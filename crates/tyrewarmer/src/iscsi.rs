@@ -22,6 +22,8 @@ const MAX_SEGMENT: u32 = 1 << 20;
 const MAX_BURST: u32 = 4 << 20;
 /// Largest transfer of one command. More is a protocol error, not a reason to allocate memory.
 pub const MAX_TRANSFER: u32 = 32 << 20;
+/// Largest amount of data of writes that are still arriving.
+const MAX_BUFFERED: u64 = 512 << 20;
 const NO_TAG: u32 = u32::MAX;
 
 pub struct Target {
@@ -46,11 +48,21 @@ struct Command {
     cdb: [u8; 16],
     expected: u32,
     reads: bool,
+    immediate: bool,
+}
+
+/// Name and session identifier: the same pair means the same session, being recovered.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Initiator {
+    name: String,
+    isid: [u8; 6],
 }
 
 struct Conn {
     stream: TcpStream,
-    isid: [u8; 6],
+    initiator: Initiator,
+    /// A discovery session may only ask for the name of the target.
+    discovery: bool,
     /// Negotiated: largest data segment the initiator accepts, and largest burst.
     segment: u32,
     burst: u32,
@@ -219,7 +231,7 @@ impl Conn {
 
     /// Ends a command and sends its reply, unless it was aborted.
     fn finish(&self, cmd: &Command, reply: Reply) {
-        self.max_cmd.fetch_add(1, SeqCst);
+        self.max_cmd.fetch_add(u32::from(!cmd.immediate), SeqCst);
         let aborted = self.running.lock().unwrap().get(&cmd.tag).copied().unwrap_or(true);
         if !aborted && self.send_reply(cmd, reply).is_err() {
             // The reader notices and ends the session.
@@ -249,7 +261,7 @@ impl Conn {
 }
 
 struct Login {
-    isid: [u8; 6],
+    initiator: Initiator,
     discovery: bool,
     segment: u32,
     burst: u32,
@@ -326,7 +338,8 @@ impl Target {
         stream.set_read_timeout(None)?;
         let conn = Arc::new(Conn {
             stream,
-            isid: login.isid,
+            initiator: login.initiator,
+            discovery: login.discovery,
             segment: login.segment,
             burst: login.burst,
             out: Mutex::new(login.stat_sn),
@@ -340,7 +353,7 @@ impl Target {
             let mut session = self.session.lock().unwrap();
             match session.take() {
                 // Another system is using the disk: two would corrupt the file system.
-                Some(old) if old.isid != conn.isid => {
+                Some(old) if old.initiator != conn.initiator => {
                     *session = Some(old);
                     (reply[1], reply[36], reply[37]) = (0, 3, 2);
                     return conn.send(reply, &[]);
@@ -366,7 +379,7 @@ impl Target {
 
     /// Negotiates until the full feature phase. The last reply is left to the caller.
     fn login(&self, stream: &TcpStream) -> io::Result<Login> {
-        let mut l = Login { isid: [0; 6], discovery: false, segment: 8192, burst: 262_144, cmd_sn: 0, stat_sn: 0, reply: [0; 48], keys: Vec::new() };
+        let mut l = Login { initiator: Initiator::default(), discovery: false, segment: 8192, burst: 262_144, cmd_sn: 0, stat_sn: 0, reply: [0; 48], keys: Vec::new() };
         let mut target_name = None;
         let mut first = true;
         loop {
@@ -375,16 +388,20 @@ impl Target {
                 return Err(protocol_error("login expected"));
             }
             let text = read_text(stream, &pdu)?;
-            l.isid.copy_from_slice(&pdu[8..14]);
-            l.cmd_sn = get(&pdu, 24);
+                        l.cmd_sn = get(&pdu, 24);
             let mut keys = Vec::new();
             let mut answer = |k: &str, v: &str| keys.extend(format!("{k}={v}\0").bytes());
+            if first {
+                // What the session is cannot change while it is being negotiated.
+                let named = |k: &str| pairs(&text).find(|(key, _)| *key == k).map(|(_, v)| v.to_string());
+                l.initiator = Initiator { name: named("InitiatorName").unwrap_or_default(), isid: pdu[8..14].try_into().unwrap() };
+                l.discovery = named("SessionType").as_deref() == Some("Discovery");
+                target_name = named("TargetName");
+            }
             for (key, value) in pairs(&text) {
                 let number = value.parse::<u32>().unwrap_or(0);
                 match key {
-                    "InitiatorName" | "InitiatorAlias" => {}
-                    "TargetName" => target_name = Some(value.to_string()),
-                    "SessionType" => l.discovery = value == "Discovery",
+                    "InitiatorName" | "InitiatorAlias" | "TargetName" | "SessionType" => {}
                     "AuthMethod" | "HeaderDigest" | "DataDigest" => answer(key, if value.split(',').any(|v| v == "None") { "None" } else { "Reject" }),
                     "MaxRecvDataSegmentLength" => l.segment = number.clamp(512, MAX_SEGMENT) / 512 * 512,
                     "MaxBurstLength" => {
@@ -446,15 +463,30 @@ impl Target {
             if len > MAX_SEGMENT {
                 return Err(protocol_error("segment too long"));
             }
+            if conn.discovery && !matches!(opcode, 0x00 | 0x04 | 0x06) {
+                return Err(protocol_error("not allowed in a discovery session"));
+            }
             if opcode != 0x05 && !immediate {
-                conn.expected_cmd.store(get(&pdu, 24).wrapping_add(1), SeqCst);
+                // On one connection commands arrive in order; more than the window is an abuse.
+                let number = get(&pdu, 24);
+                if number != conn.expected_cmd.load(SeqCst) || conn.max_cmd.load(SeqCst).wrapping_sub(number) >= QUEUE {
+                    return Err(protocol_error("command out of the window"));
+                }
+                conn.expected_cmd.store(number.wrapping_add(1), SeqCst);
+            }
+            if opcode == 0x01 {
+                let busy = conn.running.lock().unwrap().len() + incoming.len();
+                let buffered: u64 = incoming.values().map(|w| u64::from(w.cmd.expected)).sum();
+                if busy > 2 * QUEUE as usize || buffered > MAX_BUFFERED {
+                    return Err(protocol_error("too many commands at once"));
+                }
             }
             let mut reply = [0; 48];
             reply[1] = 0x80;
             put(&mut reply, 16, tag);
             match opcode {
                 0x01 => {
-                    let cmd = Command { tag, lun: pdu[8..16].try_into().unwrap(), cdb: pdu[32..48].try_into().unwrap(), expected: get(&pdu, 20), reads: pdu[1] & 0x40 != 0 };
+                    let cmd = Command { tag, lun: pdu[8..16].try_into().unwrap(), cdb: pdu[32..48].try_into().unwrap(), expected: get(&pdu, 20), reads: pdu[1] & 0x40 != 0, immediate };
                     if cmd.expected > MAX_TRANSFER || len > cmd.expected {
                         return Err(protocol_error("transfer too long"));
                     }

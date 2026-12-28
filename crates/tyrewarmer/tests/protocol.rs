@@ -1,0 +1,154 @@
+//! Speaks raw iSCSI to the target, to check what a well behaved initiator would never do.
+
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    time::Duration,
+};
+use tyrewarmer::{disk::Ram, iscsi::Target};
+
+const NAME: &str = "iqn.2026-12.tyrewarmer:test";
+
+fn target() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || Target::ram(NAME, Ram::new(16 << 20)).serve(listener));
+    addr
+}
+
+struct Client {
+    s: TcpStream,
+    sn: u32,
+}
+
+fn pdu(op: u8, flags: u8, tag: u32, sn: u32) -> [u8; 48] {
+    let mut p = [0; 48];
+    (p[0], p[1]) = (op, flags);
+    p[16..20].copy_from_slice(&tag.to_be_bytes());
+    p[24..28].copy_from_slice(&sn.to_be_bytes());
+    p
+}
+
+impl Client {
+    fn send(&mut self, mut p: [u8; 48], data: &[u8]) {
+        p[5..8].copy_from_slice(&(data.len() as u32).to_be_bytes()[1..]);
+        let _ = self.s.write_all(&[&p, data, &vec![0; data.len().next_multiple_of(4) - data.len()]].concat());
+    }
+    /// The next answer, or `None` if the target closed the connection.
+    fn receive(&mut self) -> Option<([u8; 48], Vec<u8>)> {
+        let mut p = [0; 48];
+        self.s.read_exact(&mut p).ok()?;
+        let len = u32::from_be_bytes([0, p[5], p[6], p[7]]) as usize;
+        let mut data = vec![0; len.next_multiple_of(4)];
+        self.s.read_exact(&mut data).ok()?;
+        data.truncate(len);
+        Some((p, data))
+    }
+    fn login(addr: SocketAddr, who: &str, isid: u8, extra: &str) -> (Self, u8) {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut c = Self { s, sn: 1 };
+        let mut p = pdu(0x43, 0x87, 1, 1);
+        p[13] = isid;
+        c.send(p, format!("InitiatorName={who}\0{extra}").replace("\\0", "\0").as_bytes());
+        let status = c.receive().map_or(0xff, |(p, _)| p[36]);
+        (c, status)
+    }
+    fn normal(addr: SocketAddr) -> Self {
+        let (c, status) = Self::login(addr, "a", 1, &format!("TargetName={NAME}\\0"));
+        assert_eq!(status, 0);
+        c
+    }
+    fn command(&mut self, tag: u32, flags: u8, cdb: &[u8], expected: u32, data: &[u8]) {
+        let mut p = pdu(0x01, flags, tag, self.sn);
+        self.sn += 1;
+        p[20..24].copy_from_slice(&expected.to_be_bytes());
+        p[32..32 + cdb.len()].copy_from_slice(cdb);
+        self.send(p, data);
+    }
+}
+
+fn read10(sector: u32, count: u16) -> [u8; 10] {
+    let (s, c) = (sector.to_be_bytes(), count.to_be_bytes());
+    [0x28, 0, s[0], s[1], s[2], s[3], 0, c[0], c[1], 0]
+}
+
+#[test]
+fn writes_and_reads_back() {
+    let mut c = Client::normal(target());
+    let data: Vec<u8> = (0..1024).map(|i| i as u8).collect();
+    let mut write = read10(100, 2);
+    write[0] = 0x2a;
+    c.command(1, 0xa0, &write, 1024, &data);
+    let (p, _) = c.receive().unwrap();
+    assert_eq!((p[0], p[3]), (0x21, 0));
+    c.command(2, 0xc0, &read10(100, 2), 1024, &[]);
+    let (p, got) = c.receive().unwrap();
+    assert_eq!((p[0], p[1] & 1, p[3]), (0x25, 1, 0));
+    assert_eq!(got, data);
+}
+
+#[test]
+fn a_discovery_session_cannot_reach_the_disk() {
+    let (mut c, status) = Client::login(target(), "a", 1, "SessionType=Discovery\\0");
+    assert_eq!(status, 0);
+    c.command(1, 0xc0, &read10(0, 1), 512, &[]);
+    assert!(c.receive().is_none());
+}
+
+#[test]
+fn the_wrong_name_is_refused() {
+    assert_eq!(Client::login(target(), "a", 1, "TargetName=iqn.other\\0").1, 2);
+    assert_eq!(Client::login(target(), "a", 1, "").1, 2);
+}
+
+#[test]
+fn a_second_initiator_cannot_take_over_but_the_first_can_recover() {
+    let addr = target();
+    let mut first = Client::normal(addr);
+    assert_eq!(Client::login(addr, "b", 1, &format!("TargetName={NAME}\\0")).1, 3);
+    assert_eq!(Client::login(addr, "a", 2, &format!("TargetName={NAME}\\0")).1, 3);
+    first.command(1, 0x80, &[0], 0, &[]);
+    assert!(first.receive().is_some());
+    let mut again = Client::normal(addr);
+    again.command(1, 0x80, &[0], 0, &[]);
+    assert!(again.receive().is_some());
+    assert!(first.receive().is_none());
+}
+
+#[test]
+fn absurd_requests_do_not_allocate_or_crash() {
+    let addr = target();
+    let mut c = Client::normal(addr);
+    // READ(16) of the whole address space, then of the whole disk in one command.
+    let mut cdb = [0u8; 16];
+    cdb[0] = 0x88;
+    cdb[10..14].fill(0xff);
+    c.command(1, 0xc0, &cdb, u32::MAX, &[]);
+    assert!(c.receive().is_none(), "a transfer over the maximum ends the session");
+    let mut c = Client::normal(addr);
+    c.command(1, 0xc0, &cdb, 512, &[]);
+    assert_eq!(c.receive().unwrap().0[3], 2);
+    c.command(2, 0xc0, &read10(32767, 2), 1024, &[]);
+    assert_eq!(c.receive().unwrap().0[3], 2, "beyond the end");
+    c.command(3, 0xc0, &[0xff], 0, &[]);
+    assert_eq!(c.receive().unwrap().0[3], 2, "unknown command");
+}
+
+#[test]
+fn commands_out_of_the_window_end_the_session() {
+    let mut c = Client::normal(target());
+    c.sn += 5;
+    c.command(1, 0x80, &[0], 0, &[]);
+    assert!(c.receive().is_none());
+}
+
+#[test]
+fn garbage_ends_the_session_only() {
+    let addr = target();
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(&[0xff; 4096]).unwrap();
+    let mut c = Client::normal(addr);
+    c.command(1, 0x80, &[0], 0, &[]);
+    assert!(c.receive().is_some());
+}

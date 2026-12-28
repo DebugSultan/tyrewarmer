@@ -1,0 +1,521 @@
+//! The cache must be indistinguishable from the hard drive, whatever happens.
+//!
+//! The disks are simulated: what was not flushed when the power goes is lost sector by sector, at
+//! random, as on real hardware.
+
+use std::{
+    io,
+    sync::{
+        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering::SeqCst},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tyrewarmer::{
+    cache::{Cache, Start},
+    disk::Disk,
+};
+
+const MB: usize = 1 << 20;
+const HDD: usize = 40 * MB;
+const PART: usize = MB; // where the partition starts
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Requests left before the power goes, for all the disks of a computer.
+struct Power(AtomicI64);
+impl Power {
+    fn use_one(&self) -> io::Result<()> {
+        if self.0.fetch_sub(1, SeqCst) > 0 {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+}
+
+struct Sim {
+    inner: Mutex<Inner>,
+    power: Arc<Power>,
+    fail: AtomicBool,
+    /// Sector that cannot be read.
+    bad: AtomicU32,
+    /// Whether requests take a random time, so that they overlap in every possible way.
+    slow: AtomicBool,
+}
+struct Inner {
+    now: Vec<u8>,
+    safe: Vec<u8>,
+    pending: Vec<(usize, usize)>,
+}
+
+impl Sim {
+    fn new(data: Vec<u8>, power: &Arc<Power>) -> Arc<Self> {
+        Arc::new(Self { inner: Mutex::new(Inner { safe: data.clone(), now: data, pending: vec![] }), power: power.clone(), fail: false.into(), bad: u32::MAX.into(), slow: false.into() })
+    }
+    /// What is left after the power went.
+    fn after_crash(&self, rng: &mut Rng) -> Vec<u8> {
+        let i = self.inner.lock().unwrap();
+        let mut left = i.safe.clone();
+        for (at, len) in &i.pending {
+            // Each request made it entirely, not at all, or in part.
+            let chance = [0, 2, 4][rng.below(3)];
+            for s in (*at..at + len).step_by(512) {
+                if rng.below(4) < chance {
+                    left[s..s + 512].copy_from_slice(&i.now[s..s + 512]);
+                }
+            }
+        }
+        left
+    }
+    fn content(&self) -> Vec<u8> {
+        self.inner.lock().unwrap().now.clone()
+    }
+    fn delay(&self) {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if self.slow.load(SeqCst) {
+            let r = Rng(N.fetch_add(1, SeqCst).into()).below(8);
+            if r < 3 {
+                std::thread::sleep(Duration::from_micros(40 << r));
+            }
+        }
+    }
+}
+
+impl Disk for Sim {
+    fn len(&self) -> u64 {
+        self.inner.lock().unwrap().now.len() as u64
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.power.use_one()?;
+        let bad = u64::from(self.bad.load(SeqCst)) * 512;
+        if self.fail.load(SeqCst) || (offset <= bad && bad < offset + buf.len() as u64) {
+            return Err(io::ErrorKind::Other.into());
+        }
+        assert!(offset % 512 == 0 && buf.len() % 512 == 0);
+        self.delay();
+        buf.copy_from_slice(&self.inner.lock().unwrap().now[offset as usize..][..buf.len()]);
+        self.delay();
+        Ok(())
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.power.use_one()?;
+        if self.fail.load(SeqCst) {
+            return Err(io::ErrorKind::Other.into());
+        }
+        assert!(offset % 512 == 0 && data.len() % 512 == 0);
+        self.delay();
+        {
+            let mut i = self.inner.lock().unwrap();
+            i.now[offset as usize..][..data.len()].copy_from_slice(data);
+            i.pending.push((offset as usize, data.len()));
+        }
+        self.delay();
+        Ok(())
+    }
+    fn flush(&self) -> io::Result<()> {
+        self.power.use_one()?;
+        if self.fail.load(SeqCst) {
+            return Err(io::ErrorKind::Other.into());
+        }
+        let i = &mut *self.inner.lock().unwrap();
+        for (at, len) in i.pending.drain(..) {
+            i.safe[at..at + len].copy_from_slice(&i.now[at..at + len]);
+        }
+        Ok(())
+    }
+}
+
+/// A drive with one NTFS volume, as far as `Witness` can tell.
+fn drive(rng: &mut Rng) -> Vec<u8> {
+    let mut d = vec![0u8; HDD];
+    for c in d.chunks_mut(8) {
+        c.copy_from_slice(&rng.next().to_le_bytes());
+    }
+    d[..512].fill(0);
+    d[446 + 4] = 7;
+    d[446 + 8..446 + 12].copy_from_slice(&((PART / 512) as u32).to_le_bytes());
+    d[446 + 12..446 + 16].copy_from_slice(&(((HDD - PART) / 512) as u32).to_le_bytes());
+    d[510..512].copy_from_slice(&[0x55, 0xaa]);
+    let boot = &mut d[PART..PART + 512];
+    boot[3..11].copy_from_slice(b"NTFS    ");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 8;
+    boot[48..56].copy_from_slice(&256u64.to_le_bytes()); // MFT 1 MiB into the volume
+    boot[64] = -10i8 as u8; // records of 1 KiB
+    let log = &mut d[PART + MB + 2048..PART + MB + 3072];
+    log.fill(0);
+    log[..4].copy_from_slice(b"FILE");
+    log[20] = 56;
+    let a = &mut log[56..];
+    (a[0], a[4], a[8], a[32]) = (0x80, 72, 1, 64);
+    a[64..68].copy_from_slice(&[0x21, 2, 0x00, 0x02]); // 2 clusters at 512: 2 MiB
+    d
+}
+const LOG: u64 = (PART + 2 * MB) as u64;
+
+struct Machine {
+    hdd: Arc<Sim>,
+    ssd: Arc<Sim>,
+    cache: Arc<Cache>,
+    start: Start,
+    fillers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Machine {
+    fn boot(hdd: Vec<u8>, ssd: Vec<u8>, requests: i64) -> io::Result<Self> {
+        let power = Arc::new(Power(i64::MAX.into()));
+        let (hdd, ssd) = (Sim::new(hdd, &power), Sim::new(ssd, &power));
+        power.0.store(requests, SeqCst);
+        let (cache, start) = Cache::open(hdd.clone(), ssd.clone(), "S1")?;
+        let fillers = (0..2)
+            .map(|_| {
+                let c = cache.clone();
+                std::thread::spawn(move || c.run_filler())
+            })
+            .collect();
+        Ok(Self { hdd, ssd, cache, start, fillers })
+    }
+    fn close(self) -> (Vec<u8>, Vec<u8>) {
+        self.cache.close().unwrap();
+        self.fillers.into_iter().for_each(|f| f.join().unwrap());
+        (self.hdd.content(), self.ssd.content())
+    }
+    fn crash(self, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
+        self.hdd.power.0.store(0, SeqCst);
+        let left = (self.hdd.after_crash(rng), self.ssd.after_crash(rng));
+        let _ = self.cache.close();
+        self.fillers.into_iter().for_each(|f| f.join().unwrap());
+        left
+    }
+    /// Reads the whole drive through the cache and compares it with the drive itself.
+    fn compare(&self, what: &str) {
+        let mut seen = vec![0; MB];
+        for start in (0..HDD).step_by(MB) {
+            self.cache.read(start as u64, &mut seen).unwrap();
+            let real = &self.hdd.inner.lock().unwrap().now[start..start + MB];
+            if let Some(i) = (0..MB).find(|i| real[*i] != seen[*i]) {
+                panic!("{what}: wrong data at {:#x}, line {}", start + i, (start + i) / 65536);
+            }
+        }
+    }
+}
+
+/// Most requests go to a few places, so that they hit the same lines.
+fn place(rng: &mut Rng) -> (u64, usize) {
+    let sectors = [1, 8, 8, 16, 128, 200, 1024][rng.below(7)];
+    let zone = [0, 9 * MB, 18 * MB, 30 * MB][rng.below(4)] + PART + 4 * MB;
+    let at = if rng.below(4) == 0 { rng.below(HDD / 512) } else { zone / 512 + rng.below(2048) };
+    let at = at.min(HDD / 512 - sectors);
+    ((at * 512) as u64, sectors * 512)
+}
+
+fn sometimes_log(rng: &mut Rng, cache: &Cache, model: Option<&mut Vec<u8>>) {
+    let data = rng.next().to_le_bytes().repeat(512);
+    let at = LOG + 4096 * rng.below(2) as u64;
+    if cache.write(at, &data).is_ok() {
+        if let Some(m) = model {
+            m[at as usize..][..4096].copy_from_slice(&data);
+        }
+    }
+}
+
+fn seeds() -> std::ops::Range<u64> {
+    let n = std::env::var("SEEDS").map_or(4, |s| s.parse().unwrap());
+    let from = std::env::var("FROM").map_or(0, |s| s.parse().unwrap());
+    from..from + n
+}
+
+#[test]
+fn random_use_with_power_failures() {
+    let (mut kept, mut lines_kept) = (0, 0);
+    for seed in seeds() {
+        let mut rng = Rng(seed);
+        let (mut hdd, mut ssd) = (drive(&mut rng), vec![0u8; 8 * MB]);
+        for life in 0..6 {
+            let requests = if rng.below(4) == 0 { i64::MAX } else { 20 + rng.below(3000) as i64 };
+            let mut model = hdd.clone();
+            let m = match Machine::boot(hdd.clone(), ssd.clone(), requests) {
+                Ok(m) => m,
+                Err(_) => {
+                    // The power went during the start. Nothing is known about the SSD: take it as
+                    // it would be if everything had been written, and go on.
+                    let power = Arc::new(Power(requests.into()));
+                    let (h, s) = (Sim::new(hdd.clone(), &power), Sim::new(ssd.clone(), &power));
+                    let _ = Cache::open(h, s.clone(), "S1");
+                    ssd = s.after_crash(&mut rng);
+                    continue;
+                }
+            };
+            if let Start::Kept { lines, .. } = m.start {
+                kept += 1;
+                lines_kept += lines;
+            }
+            for op in 0..1500 {
+                let (at, len) = place(&mut rng);
+                match rng.below(20) {
+                    0..=10 => {
+                        let mut b = vec![0; len];
+                        if m.cache.read(at, &mut b).is_ok() {
+                            assert!(b == model[at as usize..][..len], "seed {seed} life {life} op {op}: read {at:#x}+{len:#x}");
+                        }
+                    }
+                    11..=16 => {
+                        let data: Vec<u8> = rng.next().to_le_bytes().repeat(len / 8);
+                        if m.cache.write(at, &data).is_ok() {
+                            model[at as usize..][..len].copy_from_slice(&data);
+                        }
+                    }
+                    17 => sometimes_log(&mut rng, &m.cache, Some(&mut model)),
+                    18 => drop(m.cache.maintain(Duration::ZERO)),
+                    _ => drop(m.cache.flush()),
+                }
+                if m.hdd.power.0.load(SeqCst) <= 0 {
+                    break;
+                }
+            }
+            (hdd, ssd) = if requests == i64::MAX && rng.below(2) == 0 {
+                m.compare(&format!("seed {seed} life {life}"));
+                m.close()
+            } else {
+                m.crash(&mut rng)
+            };
+            let m = Machine::boot(hdd.clone(), ssd.clone(), i64::MAX).unwrap();
+            m.compare(&format!("seed {seed} life {life}, after restart ({:?})", m.start));
+            assert_eq!(m.cache.stats().broken, false);
+            // Continue from the state before the comparison, which is the harder one.
+            drop(m.close());
+        }
+    }
+    println!("copies kept in {kept} starts, {lines_kept} lines");
+    assert!(kept > 0 && lines_kept > 0, "the test never exercised a warm start");
+}
+
+#[test]
+fn concurrent_use_with_power_failures() {
+    // Each sector holds a version. A read must never see an older one than the last write that
+    // was complete when the read began.
+    for seed in seeds() {
+        let mut rng = Rng(seed ^ 0xc0c0);
+        const SPAN: usize = 2048; // sectors, 1 MiB
+        let base = (PART + 15 * MB) as u64;
+        let mut hdd = drive(&mut rng);
+        hdd[base as usize..][..SPAN * 512].fill(0);
+        let mut ssd = vec![0u8; 8 * MB];
+        for life in 0..4 {
+            let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+            let first = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+            let start: Vec<u32> = m.hdd.content()[base as usize..][..SPAN * 512].chunks(512).map(first).collect();
+            let done: Vec<AtomicU32> = start.iter().map(|v| AtomicU32::new(*v)).collect();
+            let next = AtomicU32::new(start.iter().max().unwrap() + 1);
+            m.hdd.slow.store(true, SeqCst);
+            let locks: Vec<Mutex<()>> = (0..SPAN / 8).map(|_| Mutex::new(())).collect();
+            let limit = 200 + rng.below(3000) as i64;
+            m.hdd.power.0.store(if life % 2 == 0 { limit } else { i64::MAX }, SeqCst);
+            std::thread::scope(|scope| {
+                for t in 0..6u64 {
+                    let (m, done, next, locks) = (&m, &done, &next, &locks);
+                    let mut rng = Rng(seed * 100 + life * 10 + t);
+                    scope.spawn(move || {
+                        for _ in 0..400 {
+                            let count = [1, 8, 8, 40, 128, 256][rng.below(6)];
+                            let at = rng.below(SPAN - count);
+                            if t < 3 {
+                                // Writers of the same sectors take turns, as in a file system; of
+                                // the same line they do not.
+                                let _turn: Vec<_> = (at / 8..=(at + count - 1) / 8).map(|l| locks[l].lock().unwrap()).collect();
+                                let version = next.fetch_add(1, SeqCst);
+                                let data = version.to_le_bytes().repeat(count * 128);
+                                if m.cache.write(base + at as u64 * 512, &data).is_ok() {
+                                    done[at..at + count].iter().for_each(|d| d.store(version, SeqCst));
+                                }
+                            } else if rng.below(40) == 0 {
+                                let _ = m.cache.maintain(Duration::ZERO);
+                            } else {
+                                let before: Vec<u32> = done[at..at + count].iter().map(|d| d.load(SeqCst)).collect();
+                                let mut b = vec![0; count * 512];
+                                if m.cache.read(base + at as u64 * 512, &mut b).is_ok() {
+                                    for (i, s) in b.chunks(512).enumerate() {
+                                        assert!(first(s) >= before[i], "seed {seed}: sector {} is version {} but {} was written", at + i, first(s), before[i]);
+                                        assert!(s.chunks(4).all(|w| w == &s[..4]), "seed {seed}: torn sector");
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (hdd, ssd) = if life % 2 == 0 {
+                m.crash(&mut rng)
+            } else {
+                m.cache.settle();
+                m.compare(&format!("seed {seed} life {life}"));
+                m.close()
+            };
+            let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+            m.compare(&format!("seed {seed} life {life}, after restart"));
+            (hdd, ssd) = m.close();
+        }
+    }
+}
+
+fn warm(rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
+    let m = Machine::boot(drive(rng), vec![0; 48 * MB], i64::MAX).unwrap();
+    assert_eq!(m.start, Start::New);
+    m.compare("cold");
+    m.cache.settle();
+    let before = m.cache.stats();
+    m.compare("warm");
+    let after = m.cache.stats();
+    assert_eq!(after.hdd_read, before.hdd_read, "the second read must not touch the drive");
+    m.close()
+}
+
+#[test]
+fn a_clean_restart_keeps_the_copies_and_verifies_them() {
+    let (hdd, mut ssd) = warm(&mut Rng(1));
+    let m = Machine::boot(hdd.clone(), ssd.clone(), i64::MAX).unwrap();
+    let Start::Kept { lines, clean: true } = m.start else { panic!("{:?}", m.start) };
+    assert_eq!(lines, (HDD - PART) / 65536);
+    m.compare("warm start");
+    assert!(m.cache.stats().hdd_read <= PART as u64);
+    drop(m.close());
+    // Damage on the SSD is found and repaired from the drive.
+    let mut rng = Rng(2);
+    for _ in 0..200 {
+        let at = 2 * MB + rng.below(38 * MB);
+        ssd[at] ^= 1;
+    }
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.compare("damaged SSD");
+    assert!(m.cache.stats().damaged > 100);
+}
+
+#[test]
+fn a_drive_used_elsewhere_empties_the_cache() {
+    let (hdd, ssd) = warm(&mut Rng(3));
+    // Another system mounts the volume: the log or the volume record change, and also some data.
+    for at in [LOG as usize + 48, LOG as usize + 4096, PART + MB + 3 * 1024 + 48, PART + 100, 440] {
+        let mut hdd = hdd.clone();
+        hdd[at] ^= 0x10;
+        hdd[20 * MB..21 * MB].fill(0xee);
+        let m = Machine::boot(hdd, ssd.clone(), i64::MAX).unwrap();
+        assert_eq!(m.start, Start::Changed, "{at:#x}");
+        m.compare("changed drive");
+        // And once emptied it works again as usual.
+        let (hdd, ssd) = m.close();
+        let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+        assert!(matches!(m.start, Start::Kept { clean: true, .. }));
+        m.compare("changed drive, next start");
+        drop(m.close());
+    }
+    // A different drive of the same size.
+    let power = Arc::new(Power(i64::MAX.into()));
+    let (_, start) = Cache::open(Sim::new(hdd, &power), Sim::new(ssd, &power), "S2").unwrap();
+    assert_eq!(start, Start::New);
+}
+
+#[test]
+fn a_power_failure_does_not_empty_the_cache() {
+    let mut rng = Rng(6);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    for _ in 0..40 {
+        sometimes_log(&mut rng, &m.cache, None);
+    }
+    m.cache.write(25 * MB as u64, &vec![1; 65536]).unwrap();
+    m.hdd.flush().unwrap(); // whole sectors: what is torn is rightly not recognised
+    let (hdd, ssd) = m.crash(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    let Start::Kept { lines, clean: false } = m.start else { panic!("{:?}", m.start) };
+    assert!(lines > 500, "only the regions being written are dropped: {lines}");
+    m.compare("after the power failure");
+    drop(m.close());
+}
+
+#[test]
+fn a_mark_is_removed_only_after_everything_it_protects_is_durable() {
+    let mut rng = Rng(8);
+    let (hdd, ssd) = warm(&mut rng);
+    for round in 0..15 {
+        let m = Machine::boot(hdd.clone(), ssd.clone(), i64::MAX).unwrap();
+        for line in 0..4 {
+            m.cache.write(25 * MB as u64 + line * 65536, &vec![round as u8 + 1; 65536]).unwrap();
+        }
+        m.cache.settle();
+        m.cache.maintain(Duration::ZERO).unwrap();
+        let (hdd, ssd) = m.crash(&mut rng);
+        let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+        m.compare(&format!("round {round} {:?}", m.start));
+        drop(m.close());
+    }
+}
+
+#[test]
+fn a_power_failure_while_emptying_does_not_revive_old_copies() {
+    let mut rng = Rng(7);
+    let (mut hdd, ssd) = warm(&mut rng);
+    hdd[LOG as usize + 48] ^= 0x10;
+    hdd[20 * MB..21 * MB].fill(0xee);
+    for requests in 0..60 {
+        let power = Arc::new(Power(requests.into()));
+        let (h, s) = (Sim::new(hdd.clone(), &power), Sim::new(ssd.clone(), &power));
+        let opened = Cache::open(h, s.clone(), "S1").is_ok();
+        for _ in 0..10 {
+            let calm = Arc::new(Power(i64::MAX.into()));
+            let (_, start) = Cache::open(Sim::new(hdd.clone(), &calm), Sim::new(s.after_crash(&mut rng), &calm), "S1").unwrap();
+            assert!(!matches!(start, Start::Kept { lines: 1.., .. }), "power lost after {requests} requests: {start:?}");
+        }
+        if opened {
+            return;
+        }
+    }
+    panic!("never opened");
+}
+
+#[test]
+fn a_failing_ssd_is_put_aside() {
+    let mut rng = Rng(4);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.ssd.fail.store(true, SeqCst);
+    m.compare("failed SSD");
+    assert!(m.cache.stats().broken);
+    let data = vec![0x77; 8192];
+    m.cache.write(25 * MB as u64, &data).unwrap();
+    m.compare("failed SSD, after a write");
+    // The SSD comes back at the next start, with copies that are now old.
+    m.ssd.fail.store(false, SeqCst);
+    let (hdd, ssd) = m.close();
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.compare("SSD back");
+    drop(m.close());
+}
+
+#[test]
+fn a_bad_sector_does_not_spread() {
+    let mut rng = Rng(5);
+    let m = Machine::boot(drive(&mut rng), vec![0; 8 * MB], i64::MAX).unwrap();
+    let bad = (30 * MB / 512 + 20) as u32;
+    m.hdd.bad.store(bad, SeqCst);
+    let mut b = vec![0; 4096];
+    let line = 30 * MB as u64;
+    assert!(m.cache.read(line + 8192, &mut b).is_err(), "sectors 16 to 23");
+    for at in [0, 4096, 12288, 65536 - 4096] {
+        m.cache.read(line + at, &mut b).unwrap();
+        assert!(b == m.hdd.content()[(line + at) as usize..][..4096]);
+    }
+    drop(m.close());
+}

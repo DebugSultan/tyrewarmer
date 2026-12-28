@@ -4,6 +4,9 @@
 //! Windows, so that no kernel driver has to be written, signed or trusted.
 
 pub mod buf;
+pub mod cache;
 pub mod disk;
+pub mod index;
 pub mod iscsi;
 pub mod scsi;
+pub mod witness;

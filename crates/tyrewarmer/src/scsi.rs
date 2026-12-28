@@ -3,6 +3,7 @@
 use crate::{
     buf::Buf,
     disk::{Disk, SECTOR},
+    iscsi::MAX_TRANSFER,
 };
 
 pub struct Unit {
@@ -98,6 +99,9 @@ impl Unit {
                 let (first, count) = extent(cdb);
                 if first.checked_add(count).is_none_or(|end| end > sectors) {
                     return OUT_OF_RANGE;
+                }
+                if count * SECTOR > u64::from(MAX_TRANSFER) {
+                    return INVALID_FIELD;
                 }
                 let mut buf = Buf::new((count * SECTOR) as usize);
                 if count > 0 && self.disk.read(first * SECTOR, &mut buf).is_err() {

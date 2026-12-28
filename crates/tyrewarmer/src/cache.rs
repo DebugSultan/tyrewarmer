@@ -1,0 +1,853 @@
+//! The cache: a [`Disk`] that is the hard drive, with the lines read before copied on an SSD.
+//!
+//! The rule everything here serves: a read never returns anything but what is on the hard drive.
+//!
+//! * Writes reach the hard drive before they are acknowledged. The SSD only holds copies.
+//! * A copy may only be stored while its line is registered in `State::fetches`. A write removes
+//!   the line from there, and from the index, before it starts.
+//! * Before the first write to a region of the drive, a mark is made durable on the SSD. After a
+//!   crash the copies in marked regions are dropped: they may be older or newer than the drive.
+//!   The mark goes away once drive, index and copies are all durable.
+//! * Every copy has a checksum, verified on first use after a restart, so the index can be saved
+//!   lazily and in any order.
+//! * [`Witness`] tells whether the drive was changed by someone else in the meantime.
+
+use crate::{
+    buf::{Buf, PAGE},
+    disk::Disk,
+    index::Index,
+    witness::{self, Witness},
+};
+use rustc_hash::FxHashMap;
+use std::{
+    io,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
+    time::{Duration, Instant, SystemTime},
+};
+use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
+
+const MAGIC: &[u8; 8] = b"TYREWRM1";
+/// The index stays under ~100 MB of memory: larger caches use larger lines.
+const MAX_SLOTS: u64 = 2 << 20;
+const MIN_LINE: u64 = 64 << 10;
+/// One bit for each region of the drive.
+const MARKS: usize = PAGE;
+const MIN_REGION: u64 = 1 << 20;
+/// Offsets on the SSD.
+const MARKS_AT: u64 = PAGE as u64;
+const WITNESS_AT: u64 = MARKS_AT + MARKS as u64;
+const INDEX_AT: u64 = WITNESS_AT + witness::AREA as u64;
+/// Copies waiting to be written to the SSD. Beyond this, data is not cached.
+const MAX_WAITING: u64 = 256 << 20;
+/// How long a region must be quiet before its mark is removed.
+const QUIET: Duration = Duration::from_secs(20);
+
+pub struct Cache {
+    hdd: Arc<dyn Disk>,
+    ssd: Arc<dyn Disk>,
+    id: u64,
+    line: u64,
+    region: u64,
+    data_at: u64,
+    state: Mutex<State>,
+    fill_ready: Condvar,
+    filled: Condvar,
+    marks: Mutex<Marks>,
+    witness: Mutex<Witness>,
+    /// Set when the SSD fails: from then on only the hard drive is used.
+    broken: AtomicBool,
+    /// Set once the SSD, after failing, has accepted that its content is void.
+    voided: AtomicBool,
+    stats: Counters,
+}
+
+struct State {
+    index: Index,
+    /// Lines being read from the drive, or in memory on their way to the SSD.
+    fetches: FxHashMap<u32, Arc<Fetch>>,
+    writers: FxHashMap<u32, Writers>,
+    queue: std::collections::VecDeque<Arc<Fetch>>,
+    waiting: u64,
+    filling: usize,
+    closing: bool,
+}
+
+struct Writers {
+    count: u32,
+    /// Two writes overlapped: the order in which they reached the drive is unknown.
+    mixed: bool,
+}
+
+/// Consecutive lines read together.
+struct Fetch {
+    first: u32,
+    data: Mutex<Option<Result<Arc<Buf>, ()>>>,
+    ready: Condvar,
+}
+
+struct Marks {
+    bits: Vec<u8>,
+    regions: FxHashMap<u32, Region>,
+}
+
+struct Region {
+    active: u32,
+    last: Instant,
+}
+
+#[derive(Default)]
+struct Counters {
+    ssd_read: AtomicU64,
+    hdd_read: AtomicU64,
+    written: AtomicU64,
+    stored: AtomicU64,
+    skipped: AtomicU64,
+    damaged: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Bytes delivered from the SSD and from memory, and from the hard drive.
+    pub ssd_read: u64,
+    pub hdd_read: u64,
+    pub written: u64,
+    /// Bytes copied to the SSD, and not copied because it could not keep up.
+    pub stored: u64,
+    pub skipped: u64,
+    /// Copies that failed verification and were read again from the drive.
+    pub damaged: u64,
+    pub used: u64,
+    pub capacity: u64,
+    pub line: u64,
+    pub broken: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// First use, or a different drive or size.
+    New,
+    /// The copies of the last time are good.
+    Kept { lines: usize, clean: bool },
+    /// The drive was changed by someone else: everything was dropped.
+    Changed,
+}
+
+impl Fetch {
+    fn new(first: u32) -> Arc<Self> {
+        Arc::new(Self { first, data: Mutex::new(None), ready: Condvar::new() })
+    }
+    fn publish(&self, data: Result<Arc<Buf>, ()>) {
+        *self.data.lock().unwrap() = Some(data);
+        self.ready.notify_all();
+    }
+    fn wait(&self) -> Result<Arc<Buf>, ()> {
+        let mut data = self.data.lock().unwrap();
+        loop {
+            match &*data {
+                Some(d) => return d.clone(),
+                None => data = self.ready.wait(data).unwrap(),
+            }
+        }
+    }
+    fn peek(&self) -> Option<Arc<Buf>> {
+        self.data.lock().unwrap().as_ref()?.as_ref().ok().cloned()
+    }
+}
+
+fn now() -> u32 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
+}
+
+/// Reads any range from a disk that wants aligned memory and whole pages.
+fn read_pages(disk: &dyn Disk, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    let page = PAGE as u64;
+    if offset % page == 0 && out.len() % PAGE == 0 && out.as_ptr() as usize % PAGE == 0 {
+        return disk.read(offset, out);
+    }
+    let start = offset / page * page;
+    let len = (offset + out.len() as u64 - start).next_multiple_of(page).min(disk.len() - start);
+    let mut b = Buf::new(len as usize);
+    disk.read(start, &mut b)?;
+    out.copy_from_slice(&b[(offset - start) as usize..][..out.len()]);
+    Ok(())
+}
+
+struct Layout {
+    line: u64,
+    region: u64,
+    slots: u32,
+    data_at: u64,
+}
+
+fn layout(ssd: u64, hdd: u64) -> io::Result<Layout> {
+    let mut line = MIN_LINE;
+    while ssd / line > MAX_SLOTS {
+        line *= 2;
+    }
+    let slots = (ssd / line) as u32;
+    let index = (slots as u64).div_ceil(crate::index::PER_PAGE as u64) * PAGE as u64;
+    let data_at = (INDEX_AT + index).next_multiple_of(1 << 20);
+    let slots = (ssd.saturating_sub(data_at) / line).min(u64::from(slots)) as u32;
+    let region = hdd.div_ceil(MARKS as u64 * 8).next_power_of_two().max(MIN_REGION);
+    if slots < 16 || hdd / line >= u64::from(u32::MAX) - 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "cache too small or drive too large"));
+    }
+    Ok(Layout { line, region, slots, data_at })
+}
+
+impl Cache {
+    /// Opens the cache for `hdd` stored on `ssd`, keeping the copies that can be trusted.
+    pub fn open(hdd: Arc<dyn Disk>, ssd: Arc<dyn Disk>, serial: &str) -> io::Result<(Arc<Self>, Start)> {
+        let l = layout(ssd.len(), hdd.len())?;
+        let mut head = Buf::new(PAGE);
+        ssd.read(0, &mut head)?;
+        let field = |n: usize| u64::from_le_bytes(head[8 + n * 8..16 + n * 8].try_into().unwrap());
+        let valid = head[..8] == *MAGIC && field(6) == xxh3_64(&head[..56]);
+        let same = valid && [field(1), field(2), field(3), field(4)] == [hdd.len(), l.line, u64::from(l.slots), xxh3_64(serial.as_bytes())];
+        let (mut start, mut id, mut index) = (Start::New, field(0), None);
+        let mut marks = vec![0; MARKS];
+        if same {
+            let mut saved = Buf::new(witness::AREA);
+            ssd.read(WITNESS_AT, &mut saved)?;
+            start = Start::Changed;
+            if let Some(covered) = Witness::verify(&*hdd, &saved) {
+                let mut m = Buf::new(MARKS);
+                ssd.read(MARKS_AT, &mut m)?;
+                marks.copy_from_slice(&m);
+                let mut pages = Buf::new((l.slots as usize).div_ceil(crate::index::PER_PAGE) * PAGE);
+                ssd.read(INDEX_AT, &mut pages)?;
+                let good = |line: u32| {
+                    let (a, b) = (u64::from(line) * l.line, (u64::from(line) + 1) * l.line);
+                    let marked = (a / l.region..b.div_ceil(l.region)).any(|r| marks.get(r as usize / 8).is_none_or(|m| m >> (r % 8) & 1 == 1));
+                    !marked && covered.iter().any(|(from, to)| a >= *from && b <= *to)
+                };
+                let i = Index::load(l.slots, &pages, good);
+                start = Start::Kept { lines: i.len(), clean: marks.iter().all(|m| *m == 0) };
+                index = Some(i);
+            }
+        }
+        let index = index.unwrap_or_else(|| {
+            // A new identity makes every copy on the SSD fail its checksum, even if the old index
+            // were to be read back.
+            id = xxh3_64(&SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes()) ^ id.rotate_left(1);
+            marks.fill(0);
+            let mut i = Index::new(l.slots);
+            i.mark_all_dirty();
+            i
+        });
+        let keeping = matches!(start, Start::Kept { .. });
+        if !keeping {
+            // First of all, or a crash while the rest is replaced could revive the old copies.
+            ssd.write(0, &Buf::new(PAGE))?;
+            ssd.flush()?;
+        }
+        let witness = Witness::observe(&*hdd)?;
+        let regions = (0..MARKS as u32 * 8).filter(|r| marks[*r as usize / 8] >> (r % 8) & 1 == 1);
+        let regions = regions.map(|r| (r, Region { active: 0, last: Instant::now() })).collect();
+        let cache = Arc::new(Self {
+            state: Mutex::new(State { index, fetches: FxHashMap::default(), writers: FxHashMap::default(), queue: Default::default(), waiting: 0, filling: 0, closing: false }),
+            fill_ready: Condvar::new(),
+            filled: Condvar::new(),
+            marks: Mutex::new(Marks { bits: marks, regions }),
+            witness: Mutex::new(witness),
+            broken: AtomicBool::new(false),
+            voided: AtomicBool::new(false),
+            stats: Counters::default(),
+            id,
+            line: l.line,
+            region: l.region,
+            data_at: l.data_at,
+            hdd,
+            ssd,
+        });
+        if !keeping {
+            cache.save_index()?;
+            cache.save_marks(&cache.marks.lock().unwrap())?;
+        }
+        cache.save_witness(&cache.witness.lock().unwrap())?;
+        if !keeping {
+            // Last, once everything it vouches for is durable.
+            cache.ssd.flush()?;
+            let fields = [id, cache.hdd.len(), l.line, u64::from(l.slots), xxh3_64(serial.as_bytes()), 0];
+            head.fill(0);
+            head[..8].copy_from_slice(MAGIC);
+            for (n, f) in fields.iter().enumerate() {
+                head[8 + n * 8..16 + n * 8].copy_from_slice(&f.to_le_bytes());
+            }
+            let sum = xxh3_64(&head[..56]);
+            head[56..64].copy_from_slice(&sum.to_le_bytes());
+            cache.ssd.write(0, &head)?;
+            cache.ssd.flush()?;
+        }
+        Ok((cache, start))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    fn working(&self) -> bool {
+        !self.broken.load(Relaxed)
+    }
+
+    /// The SSD failed. Its copies can no longer be kept right, so they are not used any more.
+    fn fail(&self) {
+        if self.broken.swap(true, Relaxed) {
+            return;
+        }
+        {
+            let mut st = self.state();
+            st.index.retain(|_| false);
+            st.fetches.clear();
+        }
+        self.void();
+    }
+
+    /// If the fault is only a passing one, the copies must not come back at the next start. Tried
+    /// again until it works, because from now on they grow old.
+    fn void(&self) {
+        if !self.working() && !self.voided.load(Relaxed) && self.ssd.write(0, &Buf::new(PAGE)).and_then(|()| self.ssd.flush()).is_ok() {
+            self.voided.store(true, Relaxed);
+        }
+    }
+
+    pub fn stats(&self) -> Stats {
+        let (c, used) = (&self.stats, self.state().index.len() as u64);
+        Stats {
+            ssd_read: c.ssd_read.load(Relaxed),
+            hdd_read: c.hdd_read.load(Relaxed),
+            written: c.written.load(Relaxed),
+            stored: c.stored.load(Relaxed),
+            skipped: c.skipped.load(Relaxed),
+            damaged: c.damaged.load(Relaxed),
+            used: used * self.line,
+            capacity: (self.ssd.len() - self.data_at) / self.line * self.line,
+            line: self.line,
+            broken: !self.working(),
+        }
+    }
+
+    fn slot_at(&self, slot: u32) -> u64 {
+        self.data_at + u64::from(slot) * self.line
+    }
+
+    fn sum(&self, line: u32, data: &[u8]) -> u64 {
+        xxh3_64_with_seed(data, self.id ^ u64::from(line))
+    }
+
+    /// Length of a line: the last one of the drive may be shorter.
+    fn line_len(&self, line: u32) -> usize {
+        self.line.min(self.hdd.len() - u64::from(line) * self.line) as usize
+    }
+
+    /// Reads part of a copy into `out`. The slot must be pinned.
+    fn read_slot(&self, slot: u32, line: u32, sum: u64, verified: bool, at: u64, out: &mut [u8]) -> bool {
+        if verified {
+            return match read_pages(&*self.ssd, self.slot_at(slot) + at, out) {
+                Ok(()) => true,
+                Err(_) => {
+                    self.fail();
+                    false
+                }
+            };
+        }
+        let mut whole = Buf::new(self.line as usize);
+        if self.ssd.read(self.slot_at(slot), &mut whole).is_err() {
+            self.fail();
+            return false;
+        }
+        if self.sum(line, &whole) != sum {
+            self.stats.damaged.fetch_add(1, Relaxed);
+            return false;
+        }
+        out.copy_from_slice(&whole[at as usize..][..out.len()]);
+        self.state().index.set_verified(slot, line);
+        true
+    }
+
+    /// Queues lines in memory to be written to the SSD, or gives up on them.
+    fn store(&self, fetch: Arc<Fetch>, bytes: u64) {
+        let mut st = self.state();
+        if !self.working() || st.closing || st.waiting + bytes > MAX_WAITING {
+            self.stats.skipped.fetch_add(bytes, Relaxed);
+            st.forget(&fetch, bytes.div_ceil(self.line) as u32);
+            return;
+        }
+        st.waiting += bytes;
+        st.queue.push_back(fetch);
+        self.fill_ready.notify_one();
+    }
+
+    /// Writes to the SSD what [`Cache::store`] queued, until [`Cache::close`].
+    pub fn run_filler(&self) {
+        let mut st = self.state();
+        loop {
+            let Some(fetch) = st.queue.pop_front() else {
+                if st.closing {
+                    return;
+                }
+                st = self.fill_ready.wait(st).unwrap();
+                continue;
+            };
+            st.filling += 1;
+            drop(st);
+            let data = fetch.peek().expect("only complete fetches are queued");
+            self.fill(&fetch, &data);
+            st = self.state();
+            st.filling -= 1;
+            st.waiting -= data.len() as u64;
+            self.filled.notify_all();
+        }
+    }
+
+    fn fill(&self, fetch: &Arc<Fetch>, data: &Buf) {
+        let line = self.line as usize;
+        let lines = data.len().div_ceil(line);
+        let mut slots: Vec<Option<u32>> = {
+            let mut st = self.state();
+            (0..lines as u32).map(|i| if st.owns(fetch, fetch.first + i) { st.index.allocate() } else { None }).collect()
+        };
+        let mut sums = vec![0; lines];
+        let mut i = 0;
+        while i < lines {
+            let Some(slot) = slots[i] else {
+                i += 1;
+                continue;
+            };
+            // Neighbouring lines in neighbouring slots go in one write.
+            let mut n = 1;
+            while i + n < lines && slots[i + n] == Some(slot + n as u32) {
+                n += 1;
+            }
+            let part = &data[i * line..data.len().min((i + n) * line)];
+            let padded;
+            let part = if part.len() % line == 0 {
+                part
+            } else {
+                let mut b = Buf::new(n * line);
+                b[..part.len()].copy_from_slice(part);
+                padded = b;
+                &padded[..]
+            };
+            for k in 0..n {
+                sums[i + k] = self.sum(fetch.first + (i + k) as u32, &part[k * line..][..line]);
+            }
+            if self.ssd.write(self.slot_at(slot), part).is_err() {
+                self.fail();
+            }
+            i += n;
+        }
+        let mut st = self.state();
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let n = fetch.first + i as u32;
+            let owned = st.owns(fetch, n);
+            match slot.take() {
+                // Only if no write happened since the data was read.
+                Some(slot) if owned && self.working() => {
+                    st.index.commit(slot, n, sums[i], now());
+                    self.stats.stored.fetch_add(self.line, Relaxed);
+                }
+                Some(slot) => st.index.unpin(slot),
+                None => {}
+            }
+            if owned {
+                st.fetches.remove(&n);
+            }
+        }
+    }
+
+    /// Waits until everything queued is on the SSD.
+    pub fn settle(&self) {
+        let mut st = self.state();
+        while !st.queue.is_empty() || st.filling > 0 {
+            st = self.filled.wait(st).unwrap();
+        }
+    }
+
+    fn save_index(&self) -> io::Result<()> {
+        const RUN: usize = 64;
+        let mut from = 0;
+        loop {
+            let mut pages = Buf::new(RUN * PAGE);
+            let (mut first, mut n) = (0, 0);
+            {
+                let mut st = self.state();
+                while n < RUN {
+                    let page = &mut pages[n * PAGE..][..PAGE];
+                    let next = if n == 0 { from } else { first + n };
+                    match st.index.take_dirty(next, page) {
+                        Some(p) if n == 0 => first = p,
+                        Some(p) if p == first + n => {}
+                        // Not adjacent: it goes in the next run.
+                        Some(p) => {
+                            st.index.mark_dirty(p);
+                            break;
+                        }
+                        None => break,
+                    }
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            self.ssd.write(INDEX_AT + (first * PAGE) as u64, &pages[..n * PAGE])?;
+            from = first + n;
+        }
+    }
+
+    fn save_marks(&self, marks: &Marks) -> io::Result<()> {
+        let mut b = Buf::new(MARKS);
+        b.copy_from_slice(&marks.bits);
+        self.ssd.write(MARKS_AT, &b)
+    }
+
+    fn save_witness(&self, witness: &Witness) -> io::Result<()> {
+        let mut b = Buf::new(witness::AREA);
+        witness.save(&mut b);
+        self.ssd.write(WITNESS_AT, &b)
+    }
+
+    fn regions(&self, offset: u64, len: u64) -> std::ops::Range<u32> {
+        (offset / self.region) as u32..(offset + len).div_ceil(self.region) as u32
+    }
+
+    /// Makes sure that a crash during this write is noticed.
+    fn begin_write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut marks = self.marks.lock().unwrap();
+        let mut new = false;
+        for r in self.regions(offset, data.len() as u64) {
+            let region = marks.regions.entry(r).or_insert(Region { active: 0, last: Instant::now() });
+            region.active += 1;
+            let (byte, bit) = (r as usize / 8, 1 << (r % 8));
+            new |= marks.bits[byte] & bit == 0;
+            marks.bits[byte] |= bit;
+        }
+        if new && self.working() {
+            self.save_marks(&marks)?;
+            self.ssd.flush()?;
+        }
+        drop(marks);
+        let mut witness = self.witness.lock().unwrap();
+        if witness.touches(offset, data.len() as u64) {
+            witness.note(offset, data);
+            if self.working() {
+                self.save_witness(&witness)?;
+                self.ssd.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn end_write(&self, offset: u64, len: u64) {
+        let mut marks = self.marks.lock().unwrap();
+        for r in self.regions(offset, len) {
+            let region = marks.regions.get_mut(&r).expect("marked by begin_write");
+            region.active -= 1;
+            region.last = Instant::now();
+        }
+    }
+
+    /// Saves the index and removes the marks of the regions quiet for `quiet`. To be called every
+    /// few seconds.
+    pub fn maintain(&self, quiet: Duration) -> io::Result<()> {
+        if !self.working() {
+            return Ok(());
+        }
+        let done = self.try_maintain(quiet);
+        if done.is_err() {
+            self.fail();
+        }
+        done
+    }
+
+    fn try_maintain(&self, quiet: Duration) -> io::Result<()> {
+        let is_quiet = |r: &Region| r.active == 0 && r.last.elapsed() >= quiet;
+        let candidates: Vec<(u32, Instant)> = self.marks.lock().unwrap().regions.iter().filter(|(_, r)| is_quiet(r)).map(|(n, r)| (*n, r.last)).collect();
+        if candidates.is_empty() {
+            return self.save_index();
+        }
+        // The order matters: the drive, then the index without the old copies, then the marks.
+        if self.hdd.flush().is_err() {
+            return Ok(());
+        }
+        self.save_index()?;
+        self.ssd.flush()?;
+        let mut marks = self.marks.lock().unwrap();
+        for (n, last) in candidates {
+            if marks.regions.get(&n).is_some_and(|r| r.active == 0 && r.last == last) {
+                marks.regions.remove(&n);
+                marks.bits[n as usize / 8] &= !(1 << (n % 8));
+            }
+        }
+        self.save_marks(&marks)
+    }
+
+    /// Stops the fillers and leaves everything durable. No reads or writes may follow.
+    pub fn close(&self) -> io::Result<()> {
+        self.settle();
+        self.state().closing = true;
+        self.fill_ready.notify_all();
+        self.hdd.flush()?;
+        if !self.working() {
+            self.void();
+            return Ok(());
+        }
+        // Take the layout of the drive as it is now, for partitions created in the meantime.
+        *self.witness.lock().unwrap() = Witness::observe(&*self.hdd)?;
+        self.save_witness(&self.witness.lock().unwrap())?;
+        self.state().index.mark_all_dirty();
+        self.maintain(Duration::ZERO)?;
+        self.ssd.flush()
+    }
+
+    pub fn run_maintenance(&self, stop: &AtomicBool) {
+        let mut last = Instant::now();
+        while !stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
+            if last.elapsed() > Duration::from_secs(5) {
+                let _ = self.maintain(QUIET);
+                last = Instant::now();
+            }
+        }
+    }
+}
+
+impl State {
+    /// Whether the data of `fetch` for this line is still what is on the drive.
+    fn owns(&self, fetch: &Arc<Fetch>, line: u32) -> bool {
+        self.fetches.get(&line).is_some_and(|f| Arc::ptr_eq(f, fetch))
+    }
+    fn forget(&mut self, fetch: &Arc<Fetch>, lines: u32) {
+        for line in fetch.first..fetch.first + lines {
+            if self.owns(fetch, line) {
+                self.fetches.remove(&line);
+            }
+        }
+    }
+}
+
+enum Step {
+    /// Copy on the SSD, pinned.
+    Copy { slot: u32, sum: u64, verified: bool },
+    /// Being read by someone, or in memory.
+    Shared(Arc<Fetch>),
+    /// To be read by us, on behalf of everyone.
+    Mine(Arc<Fetch>),
+    /// Being written: to be read directly and not kept.
+    Direct,
+}
+
+impl Disk for Cache {
+    fn len(&self) -> u64 {
+        self.hdd.len()
+    }
+
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if !self.working() {
+            self.stats.hdd_read.fetch_add(buf.len() as u64, Relaxed);
+            return self.hdd.read(offset, buf);
+        }
+        let end = offset + buf.len() as u64;
+        let (first, last) = ((offset / self.line) as u32, ((end - 1) / self.line) as u32);
+        let mut steps = Vec::with_capacity((last - first + 1) as usize);
+        {
+            let (mut st, now) = (self.state(), now());
+            let mut mine: Option<Arc<Fetch>> = None;
+            for line in first..=last {
+                let step = if let Some(hit) = st.index.lookup(line, now) {
+                    Step::Copy { slot: hit.slot, sum: hit.sum, verified: hit.verified }
+                } else if let Some(f) = st.fetches.get(&line) {
+                    Step::Shared(f.clone())
+                } else if st.writers.contains_key(&line) {
+                    Step::Direct
+                } else {
+                    let f = mine.take().unwrap_or_else(|| Fetch::new(line));
+                    st.fetches.insert(line, f.clone());
+                    Step::Mine(f)
+                };
+                mine = if let Step::Mine(f) = &step { Some(f.clone()) } else { None };
+                steps.push(step);
+            }
+        }
+        // The part of the request, relative to its start, that falls in lines a..b.
+        let part = |a: usize, b: usize| {
+            let from = (u64::from(first) + a as u64) * self.line;
+            let to = (u64::from(first) + b as u64) * self.line;
+            (from.max(offset) - offset) as usize..(to.min(end) - offset) as usize
+        };
+        let mut failed: Option<io::Error> = None;
+        let mut i = 0;
+        // Our own reads first: others may be waiting for them.
+        while i < steps.len() {
+            let Step::Mine(fetch) = &steps[i] else {
+                i += 1;
+                continue;
+            };
+            let n = steps[i..].iter().take_while(|s| matches!(s, Step::Mine(f) if Arc::ptr_eq(f, fetch))).count();
+            let lines = fetch.first..fetch.first + n as u32;
+            let mut data = Buf::new(lines.clone().map(|l| self.line_len(l)).sum());
+            let range = part(i, i + n);
+            match self.hdd.read(u64::from(fetch.first) * self.line, &mut data) {
+                Ok(()) => {
+                    let data = Arc::new(data);
+                    fetch.publish(Ok(data.clone()));
+                    let skip = offset + range.start as u64 - u64::from(fetch.first) * self.line;
+                    let len = range.len();
+                    buf[range].copy_from_slice(&data[skip as usize..][..len]);
+                    self.stats.hdd_read.fetch_add(len as u64, Relaxed);
+                    self.store(fetch.clone(), data.len() as u64);
+                }
+                Err(_) => {
+                    // A bad sector nearby must not make the good ones unreadable.
+                    fetch.publish(Err(()));
+                    self.state().forget(fetch, n as u32);
+                    failed = self.direct(offset, range, buf).err().or(failed);
+                }
+            }
+            i += n;
+        }
+        for (i, step) in steps.iter().enumerate() {
+            let range = part(i, i + 1);
+            let line = first + i as u32;
+            let at = offset + range.start as u64 - u64::from(line) * self.line;
+            match step {
+                Step::Mine(_) => {}
+                Step::Copy { slot, sum, verified } => {
+                    let ok = self.read_slot(*slot, line, *sum, *verified, at, &mut buf[range.clone()]);
+                    let mut st = self.state();
+                    st.index.unpin(*slot);
+                    if ok {
+                        self.stats.ssd_read.fetch_add(range.len() as u64, Relaxed);
+                    } else {
+                        st.index.remove(line);
+                        drop(st);
+                        failed = self.direct(offset, range, buf).err().or(failed);
+                    }
+                }
+                Step::Shared(fetch) => match fetch.wait() {
+                    Ok(data) => {
+                        let skip = offset + range.start as u64 - u64::from(fetch.first) * self.line;
+                        self.stats.ssd_read.fetch_add(range.len() as u64, Relaxed);
+                        let len = range.len();
+                        buf[range].copy_from_slice(&data[skip as usize..][..len]);
+                    }
+                    Err(()) => failed = self.direct(offset, range, buf).err().or(failed),
+                },
+                Step::Direct => failed = self.direct(offset, range, buf).err().or(failed),
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.begin_write(offset, data).is_err() {
+            self.fail();
+        }
+        self.void();
+        let end = offset + data.len() as u64;
+        let (first, last) = ((offset / self.line) as u32, ((end - 1) / self.line) as u32);
+        // The old content of the lines written only in part, if there is a copy to keep up to date.
+        let mut old: Vec<(u32, Old)> = Vec::new();
+        let mut cached = Vec::with_capacity((last - first + 1) as usize);
+        {
+            let mut st = self.state();
+            for line in first..=last {
+                let w = st.writers.entry(line).or_insert(Writers { count: 0, mixed: false });
+                w.count += 1;
+                w.mixed |= w.count > 1;
+                let start = u64::from(line) * self.line;
+                let partial = start < offset || start + self.line_len(line) as u64 > end;
+                let memory = st.fetches.remove(&line).and_then(|f| Some((f.peek()?, f.first)));
+                let copy = if partial && memory.is_none() { st.index.lookup(line, now()) } else { None };
+                cached.push(memory.is_some() || st.index.contains(line));
+                st.index.remove(line);
+                if partial {
+                    if let Some((data, first)) = memory {
+                        old.push((line, Old::Memory(data, (line - first) as usize * self.line as usize)));
+                    } else if let Some(hit) = copy {
+                        old.push((line, Old::Copy(hit.slot, hit.sum, hit.verified)));
+                    }
+                }
+            }
+        }
+        let mut updated: Vec<(u32, Buf)> = Vec::new();
+        for (line, old) in old {
+            let mut b = Buf::new(self.line_len(line));
+            let ok = match old {
+                Old::Memory(data, at) => {
+                    b.copy_from_slice(&data[at..][..self.line_len(line)]);
+                    true
+                }
+                Old::Copy(slot, sum, verified) => {
+                    let ok = self.read_slot(slot, line, sum, verified, 0, &mut b);
+                    self.state().index.unpin(slot);
+                    ok
+                }
+            };
+            if ok {
+                updated.push((line, b));
+            }
+        }
+        let result = self.hdd.write(offset, data);
+        self.stats.written.fetch_add(data.len() as u64, Relaxed);
+        let mut fresh = Vec::new();
+        {
+            let mut st = self.state();
+            for line in first..=last {
+                let w = st.writers.get_mut(&line).expect("registered above");
+                w.count -= 1;
+                let alone = !w.mixed;
+                if w.count == 0 {
+                    st.writers.remove(&line);
+                }
+                if result.is_err() || !alone || !cached[(line - first) as usize] || !self.working() {
+                    continue;
+                }
+                let start = u64::from(line) * self.line;
+                let (from, to) = (start.max(offset), (start + self.line_len(line) as u64).min(end));
+                let mut b = match updated.iter().position(|(l, _)| *l == line) {
+                    Some(n) => updated.swap_remove(n).1,
+                    None if from == start && to == start + self.line_len(line) as u64 => Buf::new(self.line_len(line)),
+                    None => continue,
+                };
+                b[(from - start) as usize..(to - start) as usize].copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
+                let fetch = Fetch::new(line);
+                let bytes = b.len() as u64;
+                fetch.publish(Ok(Arc::new(b)));
+                st.fetches.insert(line, fetch.clone());
+                fresh.push((fetch, bytes));
+            }
+        }
+        for (fetch, bytes) in fresh {
+            self.store(fetch, bytes);
+        }
+        self.end_write(offset, data.len() as u64);
+        result
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.hdd.flush()
+    }
+}
+
+enum Old {
+    Memory(Arc<Buf>, usize),
+    Copy(u32, u64, bool),
+}
+
+impl Cache {
+    fn direct(&self, offset: u64, range: std::ops::Range<usize>, buf: &mut [u8]) -> io::Result<()> {
+        self.stats.hdd_read.fetch_add(range.len() as u64, Relaxed);
+        read_pages(&*self.hdd, offset + range.start as u64, &mut buf[range])
+    }
+}
