@@ -9,21 +9,22 @@ use std::{
     io::{self, ErrorKind, IoSlice, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst},
         Arc, Condvar, Mutex,
     },
 };
 
 /// Commands the initiator may have outstanding.
 const QUEUE: u32 = 128;
+/// Commands and requests outside of the queue that may be pending besides those.
+const EXTRA: usize = 8;
 const WORKERS: usize = 32;
 /// Largest data segment we accept in one PDU.
 const MAX_SEGMENT: u32 = 1 << 20;
 const MAX_BURST: u32 = 4 << 20;
 /// Largest transfer of one command. More is a protocol error, not a reason to allocate memory.
-pub const MAX_TRANSFER: u32 = 32 << 20;
-/// Largest amount of data of writes that are still arriving.
-const MAX_BUFFERED: u64 = 512 << 20;
+/// With the limits above, a session can never hold more than about half a GiB.
+pub const MAX_TRANSFER: u32 = 4 << 20;
 const NO_TAG: u32 = u32::MAX;
 
 pub struct Target {
@@ -70,9 +71,19 @@ struct Conn {
     expected_cmd: AtomicU32,
     /// Highest command number allowed: grows as commands complete.
     max_cmd: AtomicU32,
-    /// Commands being executed, with whether their reply was cancelled.
-    running: Mutex<HashMap<u32, bool>>,
+    running: Mutex<HashMap<u32, Phase>>,
     changed: Condvar,
+    /// Requests to abort something that are waiting for it to end.
+    aborts: AtomicUsize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Running,
+    /// As above, but nobody wants the reply any more.
+    Cancelled,
+    /// Done with the disk and with the data.
+    Replying,
 }
 
 fn put(pdu: &mut [u8; 48], at: usize, v: u32) {
@@ -226,14 +237,25 @@ impl Conn {
     }
 
     fn start(&self, tag: u32) {
-        self.running.lock().unwrap().insert(tag, false);
+        self.running.lock().unwrap().insert(tag, Phase::Running);
+    }
+
+    /// Whether one more command can be accepted. A tag is free again once its reply is received,
+    /// which can be just before we take note of having sent it.
+    fn admit(&self, tag: u32, incoming: &HashMap<u32, Incoming>) -> bool {
+        let mut running = self.running.lock().unwrap();
+        while running.get(&tag) == Some(&Phase::Replying) {
+            running = self.changed.wait(running).unwrap();
+        }
+        let busy = running.values().filter(|p| **p != Phase::Replying).count() + incoming.len();
+        !running.contains_key(&tag) && !incoming.contains_key(&tag) && busy < QUEUE as usize + EXTRA
     }
 
     /// Ends a command and sends its reply, unless it was aborted.
     fn finish(&self, cmd: &Command, reply: Reply) {
+        let before = self.running.lock().unwrap().insert(cmd.tag, Phase::Replying);
         self.max_cmd.fetch_add(u32::from(!cmd.immediate), SeqCst);
-        let aborted = self.running.lock().unwrap().get(&cmd.tag).copied().unwrap_or(true);
-        if !aborted && self.send_reply(cmd, reply).is_err() {
+        if before == Some(Phase::Running) && self.send_reply(cmd, reply).is_err() {
             // The reader notices and ends the session.
             let _ = self.stream.shutdown(Shutdown::Both);
         }
@@ -246,7 +268,11 @@ impl Conn {
         let mut running = self.running.lock().unwrap();
         let tags: Vec<u32> = running.keys().copied().filter(|t| tag.is_none_or(|x| x == *t)).collect();
         for t in &tags {
-            running.insert(*t, true);
+            running.entry(*t).and_modify(|p| {
+                if *p == Phase::Running {
+                    *p = Phase::Cancelled;
+                }
+            });
         }
         while tags.iter().any(|t| running.contains_key(t)) {
             running = self.changed.wait(running).unwrap();
@@ -300,6 +326,7 @@ impl Target {
                     for Task { conn, cmd, data } in tasks {
                         let lun = u64::from(u16::from_be_bytes([cmd.lun[0] & 0x3f, cmd.lun[1]]));
                         let reply = self.unit.execute(lun, &cmd.cdb, data.as_deref().unwrap_or(&[]));
+                        drop(data);
                         conn.finish(&cmd, reply);
                     }
                 });
@@ -347,6 +374,7 @@ impl Target {
             max_cmd: AtomicU32::new(login.cmd_sn.wrapping_add(QUEUE - 1)),
             running: Mutex::default(),
             changed: Condvar::new(),
+            aborts: AtomicUsize::new(0),
         });
         let mut reply = login.reply;
         if !login.discovery {
@@ -474,12 +502,8 @@ impl Target {
                 }
                 conn.expected_cmd.store(number.wrapping_add(1), SeqCst);
             }
-            if opcode == 0x01 {
-                let busy = conn.running.lock().unwrap().len() + incoming.len();
-                let buffered: u64 = incoming.values().map(|w| u64::from(w.cmd.expected)).sum();
-                if busy > 2 * QUEUE as usize || buffered > MAX_BUFFERED {
-                    return Err(protocol_error("too many commands at once"));
-                }
+            if opcode == 0x01 && !conn.admit(tag, &incoming) {
+                return Err(protocol_error("too many commands at once, or a tag used twice"));
             }
             let mut reply = [0; 48];
             reply[1] = 0x80;
@@ -526,16 +550,24 @@ impl Target {
                 0x02 => {
                     reply[0] = 0x22;
                     let one = (pdu[1] & 0x7f == 1).then(|| get(&pdu, 20));
-                    let waiting = incoming.len();
-                    incoming.retain(|t, _| one.is_some_and(|x| x != *t));
-                    let dropped = waiting - incoming.len();
-                    conn.max_cmd.fetch_add(dropped as u32 + u32::from(!immediate), SeqCst);
+                    let (mut dropped, mut numbered) = (false, u32::from(!immediate));
+                    incoming.retain(|t, w| {
+                        let keep = one.is_some_and(|x| x != *t);
+                        dropped |= !keep;
+                        numbered += u32::from(!keep && !w.cmd.immediate);
+                        keep
+                    });
+                    conn.max_cmd.fetch_add(numbered, SeqCst);
+                    if conn.aborts.fetch_add(1, SeqCst) >= EXTRA {
+                        return Err(protocol_error("too many requests to abort"));
+                    }
                     // Waiting for the disk must not stop the connection.
                     let conn = conn.clone();
                     std::thread::spawn(move || {
-                        let found = conn.abort(one) || dropped > 0;
+                        let found = conn.abort(one) || dropped;
                         reply[2] = u8::from(one.is_some() && !found);
                         let _ = conn.send(reply, &[]);
+                        conn.aborts.fetch_sub(1, SeqCst);
                     });
                 }
                 0x04 => {

@@ -152,3 +152,62 @@ fn garbage_ends_the_session_only() {
     c.command(1, 0x80, &[0], 0, &[]);
     assert!(c.receive().is_some());
 }
+
+fn write10(sector: u32, count: u16) -> [u8; 10] {
+    let mut w = read10(sector, count);
+    w[0] = 0x2a;
+    w
+}
+
+#[test]
+fn a_tag_in_use_cannot_be_used_again() {
+    let mut c = Client::normal(target());
+    c.command(5, 0xa0, &write10(0, 128), 65536, &[]);
+    assert_eq!(c.receive().unwrap().0[0], 0x31, "asks for the data");
+    c.command(5, 0xa0, &write10(0, 128), 65536, &[]);
+    assert!(c.receive().is_none());
+}
+
+#[test]
+fn commands_outside_of_the_queue_are_limited() {
+    let mut c = Client::normal(target());
+    let mut accepted = 0;
+    for tag in 0..400 {
+        let mut p = pdu(0x41, 0xa0, tag, c.sn);
+        p[20..24].copy_from_slice(&(4u32 << 20).to_be_bytes());
+        p[32..42].copy_from_slice(&write10(0, 8192));
+        c.send(p, &[]);
+    }
+    while c.receive().is_some() {
+        accepted += 1;
+    }
+    assert!(accepted <= 136, "{accepted} writes of 4 MiB were accepted");
+}
+
+#[test]
+fn a_full_queue_is_served_and_its_tags_can_be_reused_at_once() {
+    let mut c = Client::normal(target());
+    for round in 0..20u8 {
+        for tag in 0..128 {
+            c.command(tag, 0xa0, &write10(tag * 8, 8), 4096, &[]);
+        }
+        let mut done = 0;
+        while done < 128 {
+            let (p, _) = c.receive().expect("a well behaved initiator must not be cut off");
+            let tag = u32::from_be_bytes(p[16..20].try_into().unwrap());
+            if p[0] == 0x31 {
+                let mut d = pdu(0x05, 0x80, tag, 0);
+                d[20..24].copy_from_slice(&p[20..24]);
+                c.send(d, &[round; 4096]);
+            } else {
+                assert_eq!((p[0], p[3]), (0x21, 0));
+                done += 1;
+            }
+        }
+    }
+    // One tag over and over: its reply is on the wire before the target is done with it.
+    for _ in 0..5000 {
+        c.command(1, 0xc0, &read10(8, 1), 512, &[]);
+        assert_eq!(c.receive().expect("tag reused after the reply").1, [19; 512]);
+    }
+}
