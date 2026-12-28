@@ -1,0 +1,9 @@
+//! TyreWarmer shows a hard drive to Windows as a new disk, whose hot blocks are read from an SSD.
+//!
+//! The new disk is served over iSCSI on the loopback interface to the initiator that is part of
+//! Windows, so that no kernel driver has to be written, signed or trusted.
+
+pub mod buf;
+pub mod disk;
+pub mod iscsi;
+pub mod scsi;

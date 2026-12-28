@@ -1,0 +1,9 @@
+[package]
+name = "tyrewarmer"
+description = "SSD block cache for hard drives on Windows, without a custom kernel driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel = "0.5"
