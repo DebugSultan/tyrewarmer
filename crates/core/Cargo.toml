@@ -1,0 +1,11 @@
+[package]
+name = "tw-core"
+description = "Platform independent logic of TyreWarmer: prefetch rules, eviction, reconciliation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+globset = "0.4"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
