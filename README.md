@@ -6,8 +6,19 @@ Keep your huge game library on a cheap hard drive and let a small SSD serve the
 blocks you actually use. The first load warms the cache, the next ones run at SSD
 speed. For Windows 11, with no custom kernel driver.
 
-> Status: prototype. Tested hard, but on a few hard drives and in a virtual machine.
-> Do not use it on data you have no copy of.
+> Status: prototype. Tested hard, but on few computers. Do not use it on data you have no
+> copy of.
+
+On a gaming PC with a 1 TB 7200 rpm hard drive and a SATA SSD, reading about 1 GB of each
+game from cold, 4 files at a time:
+
+| | hard drive | first time | after that |
+|---|---|---|---|
+| Assetto Corsa | 23.1 s | 14.5 s | 5.2 s |
+| BeamNG.drive | 28.0 s | 16.1 s | 7.0 s |
+| City Car Driving | 27.5 s | 16.8 s | 8.2 s |
+| DiRT Rally | 15.2 s | 10.3 s | 4.2 s |
+| Euro Truck Simulator 2 | 19.4 s | 9.9 s | 4.4 s |
 
 ## Use
 
