@@ -1,7 +1,11 @@
 //! Physical drives and the volumes on them.
 
 use super::{error, initiator, text, wide};
-use crate::{buf::Buf, config::Entry, disk::Disk};
+use crate::{
+    buf::Buf,
+    config::Entry,
+    disk::{Disk, DAMAGED},
+};
 use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
@@ -15,7 +19,7 @@ use std::{
 use windows::{
     core::PCWSTR,
     Win32::{
-        Foundation::{ERROR_IO_PENDING, HANDLE},
+        Foundation::{ERROR_CRC, ERROR_IO_PENDING, ERROR_SECTOR_NOT_FOUND, HANDLE},
         Storage::{
             FileSystem::*,
             IscsiDisc::{IOCTL_SCSI_GET_ADDRESS, IOCTL_SCSI_RESCAN_BUS},
@@ -385,6 +389,11 @@ pub fn restore_letters(number: u32, had: &[(u64, String)], others: bool, fixed: 
     said
 }
 
+/// Tells the sectors that the drive cannot read from all that can go wrong.
+fn failure(e: windows::core::Error) -> io::Error {
+    if [ERROR_CRC, ERROR_SECTOR_NOT_FOUND].iter().any(|d| d.to_hresult() == e.code()) { io::Error::new(DAMAGED, e) } else { e.into() }
+}
+
 /// Unbuffered access to a drive or a file, from many threads.
 pub struct Raw {
     len: u64,
@@ -454,7 +463,7 @@ impl Raw {
                     };
                     match r {
                         Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => {
-                            result = Err(e.into());
+                            result = Err(failure(e));
                             break;
                         }
                         _ => started += 1,
@@ -466,7 +475,7 @@ impl Raw {
                     match unsafe { GetOverlappedResult(handle, o, &mut moved, true) } {
                         Ok(()) if moved as usize == *len => {}
                         Ok(()) => result = Err(io::ErrorKind::UnexpectedEof.into()),
-                        Err(e) => result = Err(e.into()),
+                        Err(e) => result = Err(failure(e)),
                     }
                 }
                 result?;

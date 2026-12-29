@@ -13,7 +13,7 @@ use std::{
 };
 use tyrewarmer::{
     cache::{Cache, Memory, Start},
-    disk::Disk,
+    disk::{Disk, DAMAGED},
 };
 
 const MB: usize = 1 << 20;
@@ -105,9 +105,13 @@ impl Disk for Sim {
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.power.use_one()?;
         let bad = u64::from(self.bad.load(SeqCst)) * 512;
-        if self.fail.load(SeqCst) || (offset <= bad && bad < offset + buf.len() as u64) {
+        if self.fail.load(SeqCst) {
             self.refused.fetch_add(1, SeqCst);
             return Err(io::ErrorKind::Other.into());
+        }
+        if offset <= bad && bad < offset + buf.len() as u64 {
+            self.refused.fetch_add(1, SeqCst);
+            return Err(DAMAGED.into());
         }
         assert!(offset.is_multiple_of(512) && buf.len().is_multiple_of(512));
         std::thread::sleep(Duration::from_millis(self.pause.load(SeqCst).into()));
@@ -783,7 +787,8 @@ fn a_bad_sector_does_not_spread() {
     m.hdd.bad.store(bad, SeqCst);
     let mut b = vec![0; 4096];
     let line = 30 * MB as u64;
-    assert!(m.cache.read(line + 8192, &mut b).is_err(), "sectors 16 to 23");
+    let e = m.cache.read(line + 8192, &mut b).expect_err("sectors 16 to 23");
+    assert_eq!(e.kind(), DAMAGED, "Windows has to know that it is only that sector");
     for at in [0, 4096, 12288, 65536 - 4096] {
         m.cache.read(line + at, &mut b).unwrap();
         assert!(b == m.hdd.content()[(line + at) as usize..][..4096]);

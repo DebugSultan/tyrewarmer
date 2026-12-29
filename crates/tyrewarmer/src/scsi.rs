@@ -1,10 +1,13 @@
 //! SCSI commands of a direct access disk (SPC-4, SBC-3), for the subset that systems use.
 
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::{
+    io,
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
+};
 
 use crate::{
     buf::Buf,
-    disk::{Disk, SECTOR},
+    disk::{Disk, DAMAGED, SECTOR},
     iscsi::MAX_TRANSFER,
 };
 
@@ -32,8 +35,17 @@ pub enum Data {
 const INVALID_COMMAND: Reply = Reply::Check(5, 0x20, 0);
 const INVALID_FIELD: Reply = Reply::Check(5, 0x24, 0);
 const OUT_OF_RANGE: Reply = Reply::Check(5, 0x21, 0);
-const READ_ERROR: Reply = Reply::Check(3, 0x11, 0);
-const WRITE_ERROR: Reply = Reply::Check(3, 0x0c, 0);
+/// The drive does not work: internal target failure.
+const FAILURE: Reply = Reply::Check(4, 0x44, 0);
+
+/// Only a sector that the drive cannot read is reported as such. NTFS never uses it again: when a
+/// drive is unplugged, good sectors would be lost for ever.
+fn failed_read(e: &io::Error) -> Reply {
+    if e.kind() == DAMAGED { Reply::Check(3, 0x11, 0) } else { FAILURE }
+}
+fn failed_write(e: &io::Error) -> Reply {
+    if e.kind() == DAMAGED { Reply::Check(3, 0x0c, 0) } else { FAILURE }
+}
 
 fn be16(b: &[u8]) -> u64 {
     u64::from(u16::from_be_bytes([b[0], b[1]]))
@@ -118,8 +130,10 @@ impl Unit {
                     return INVALID_FIELD;
                 }
                 let mut buf = Buf::new((count * SECTOR) as usize);
-                if count > 0 && self.disk.read(first * SECTOR, &mut buf).is_err() {
-                    return READ_ERROR;
+                if count > 0 {
+                    if let Err(e) = self.disk.read(first * SECTOR, &mut buf) {
+                        return failed_read(&e);
+                    }
                 }
                 Reply::Good(Data::Large(buf))
             }
@@ -131,19 +145,17 @@ impl Unit {
                 if data.len() as u64 != count * SECTOR {
                     return INVALID_FIELD;
                 }
-                if count > 0 && self.disk.write(first * SECTOR, data).is_err() {
-                    return WRITE_ERROR;
-                }
                 let durable = cdb[0] != 0x0a && cdb[1] & 0x08 != 0 || matches!(cdb[0], 0x2e | 0x8e);
-                if durable && self.disk.flush().is_err() {
-                    return WRITE_ERROR;
+                let written = if count > 0 { self.disk.write(first * SECTOR, data) } else { Ok(()) };
+                match written.and_then(|()| if durable { self.disk.flush() } else { Ok(()) }) {
+                    Ok(()) => Reply::Good(Data::None),
+                    Err(e) => failed_write(&e),
                 }
-                Reply::Good(Data::None)
             }
             // SYNCHRONIZE CACHE
             0x35 | 0x91 => match self.disk.flush() {
                 Ok(()) => Reply::Good(Data::None),
-                Err(_) => WRITE_ERROR,
+                Err(e) => failed_write(&e),
             },
             // VERIFY, without comparing data
             0x2f | 0x8f if cdb[1] & 0x06 == 0 => {
@@ -155,8 +167,8 @@ impl Unit {
                 let (mut at, end) = (first * SECTOR, (first + count) * SECTOR);
                 while at < end {
                     let n = (end - at).min(buf.len() as u64) as usize;
-                    if self.disk.read(at, &mut buf[..n]).is_err() {
-                        return READ_ERROR;
+                    if let Err(e) = self.disk.read(at, &mut buf[..n]) {
+                        return failed_read(&e);
                     }
                     at += n as u64;
                 }

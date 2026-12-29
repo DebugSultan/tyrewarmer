@@ -4,6 +4,9 @@ use std::{fs::File, io, sync::RwLock};
 
 pub const SECTOR: u64 = 512;
 
+/// Kind of the error when the drive says that a sector is damaged, and nothing else is wrong.
+pub const DAMAGED: io::ErrorKind = io::ErrorKind::InvalidData;
+
 /// A disk of 512 byte sectors. Offsets and lengths are in bytes and always whole sectors.
 pub trait Disk: Send + Sync {
     fn len(&self) -> u64;

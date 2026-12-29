@@ -1,11 +1,15 @@
 //! Speaks raw iSCSI to the target, to check what a well behaved initiator would never do.
 
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     time::Duration,
 };
-use tyrewarmer::{disk::Ram, iscsi::Target};
+use tyrewarmer::{
+    disk::{Disk, Ram, DAMAGED},
+    iscsi::Target,
+    scsi::{Reply, Unit},
+};
 
 const NAME: &str = "iqn.2026-12.tyrewarmer:test";
 
@@ -252,4 +256,42 @@ fn a_disk_that_is_removed_is_not_there_any_more() {
     c.command(4, 0xc0, &read10(0, 1), 512, &[]);
     let (header, sense) = c.receive().unwrap();
     assert_eq!((header[3], sense[4] & 0xf, sense[14]), (2, 5, 0x25));
+}
+
+/// Fails in one way.
+struct Broken(io::ErrorKind);
+impl Disk for Broken {
+    fn len(&self) -> u64 {
+        1 << 20
+    }
+    fn read(&self, _: u64, _: &mut [u8]) -> io::Result<()> {
+        Err(self.0.into())
+    }
+    fn write(&self, _: u64, _: &[u8]) -> io::Result<()> {
+        Err(self.0.into())
+    }
+    fn flush(&self) -> io::Result<()> {
+        Err(self.0.into())
+    }
+}
+
+/// NTFS never uses again a sector that is reported as damaged.
+#[test]
+fn a_drive_that_is_gone_is_not_a_damaged_sector() {
+    let key = |kind: io::ErrorKind, cdb: &[u8], data: &[u8]| {
+        let unit = Unit::new(Box::new(Broken(kind)), String::new(), String::new());
+        let mut c = [0; 16];
+        c[..cdb.len()].copy_from_slice(cdb);
+        match unit.execute(0, &c, data) {
+            Reply::Check(key, ..) => key,
+            Reply::Good(_) => 0,
+        }
+    };
+    let verify = [0x2f, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    let flush = [0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let commands: [(&[u8], &[u8]); 4] = [(&read10(0, 1), &[]), (&write10(0, 1), &[0; 512]), (&verify, &[]), (&flush, &[])];
+    for (cdb, data) in commands {
+        assert_eq!(key(DAMAGED, cdb, data), 3, "medium error of {:#x}", cdb[0]);
+        assert_eq!(key(io::ErrorKind::NotConnected, cdb, data), 4, "hardware error of {:#x}", cdb[0]);
+    }
 }
