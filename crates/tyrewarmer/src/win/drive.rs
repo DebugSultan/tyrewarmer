@@ -178,8 +178,12 @@ impl Drive {
 
     /// Whether Windows still has the drive that we serve, or served, in place of this one.
     pub fn is_served(e: &Entry) -> bool {
-        let ours = |n: &u32| open_device(&path(*n), 0).and_then(|f| describe(&f)).is_ok_and(|([vendor, _, serial], _)| vendor == OURS && serial == e.id);
-        (0..64).any(|n| ours(&n))
+        (0..64).any(|n| Self::serves(n, e))
+    }
+
+    /// Whether the drive with this number is the one we serve in place of this one. It reads nothing.
+    pub fn serves(number: u32, e: &Entry) -> bool {
+        open_device(&path(number), 0).and_then(|f| describe(&f)).is_ok_and(|([vendor, _, serial], _)| vendor == OURS && serial == e.id)
     }
 
     /// The original drive with this identity, never the one we serve. It usually keeps the number

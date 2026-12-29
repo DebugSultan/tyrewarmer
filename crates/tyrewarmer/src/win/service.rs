@@ -17,7 +17,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
         Arc, Condvar, Mutex,
     },
     thread::JoinHandle,
@@ -70,6 +70,8 @@ struct Served {
     target: Arc<Target>,
     addr: SocketAddr,
     session: initiator::Session,
+    /// The one Windows gave to the drive we serve, the last time it was asked.
+    number: AtomicU32,
     adapter: Option<u8>,
     server: JoinHandle<()>,
     helpers: Vec<JoinHandle<()>>,
@@ -173,7 +175,7 @@ impl Served {
                 return Err(e);
             }
         };
-        let served = Self { entry: entry.clone(), hdd, cache, target, addr, session, adapter: Drive::adapter(number).ok(), server, helpers, since: Instant::now() };
+        let served = Self { entry: entry.clone(), hdd, cache, target, addr, session, number: AtomicU32::new(number), adapter: Drive::adapter(number).ok(), server, helpers, since: Instant::now() };
         if Drive::get(number).is_ok_and(|d| d.offline) {
             if let Err(e) = Drive::set_offline(number, false, false) {
                 served.stop(true, PATIENT)?;
@@ -185,7 +187,14 @@ impl Served {
     }
 
     fn number(&self) -> io::Result<u32> {
-        initiator::drive_of(self.session, Duration::ZERO)
+        let known = self.number.load(SeqCst);
+        if Drive::serves(known, &self.entry) {
+            return Ok(known);
+        }
+        // Not every time: to answer, Windows reads the partition table again from the drive.
+        let number = initiator::drive_of(self.session, Duration::ZERO)?;
+        self.number.store(number, SeqCst);
+        Ok(number)
     }
 
     /// Volumes that can be reached by a letter, with whether their copies survive a restart.
