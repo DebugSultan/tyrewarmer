@@ -10,7 +10,7 @@ use library::{fill, seed, Entry, BLOCK};
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     time::Instant,
 };
@@ -20,6 +20,7 @@ twbench verify <dir> [threads] [filter]    read every file, check every block
 twbench mmap <dir> [filter]                same, through memory mapped files
 twbench random <dir> <reads> [filter]      random 4K-256K reads, checked
 twbench load <dir> <car,...> <track> [threads]   time to read some cars and one track, cold
+twbench game <dir> <part> <parts> <MiB> [threads]   time to read one part of an installed game, cold
 twbench purge                              drop the Windows file cache";
 
 fn main() {
@@ -36,6 +37,7 @@ fn main() {
             let cars = arg(2).unwrap_or("0").split(',').map(|c| c.parse().unwrap_or_else(|_| fail(&format!("not a number: {c}"))));
             load(dir(), &cars.collect::<Vec<u32>>(), num(3, 0) as u32, num(4, 1) as usize)
         }
+        Some("game") => game(dir(), num(2, 0) as usize, num(3, 1) as usize, num(4, 1024) << 20, num(5, 1) as usize),
         Some("purge") => return os::purge_file_cache().unwrap_or_else(|e| fail(&e)),
         _ => fail(USAGE),
     };
@@ -213,4 +215,115 @@ fn load(dir: &Path, cars: &[u32], track: u32, threads: usize) -> u64 {
         }
     });
     tally.report("load", files.len(), start)
+}
+
+/// At most this much of each file: games read a piece of their largest archives, not all of them.
+const PIECE: u64 = 256 << 20;
+
+/// Every file under `dir`, folder by folder, always in the same order.
+fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> std::io::Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    let mut folders = Vec::new();
+    for e in entries {
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            folders.push(e.path());
+        } else if kind.is_file() {
+            out.push((e.path(), e.metadata()?.len()));
+        }
+    }
+    folders.iter().try_for_each(|f| walk(f, out))
+}
+
+/// The files of one part: groups of neighbours, as a game reads the folder of a car or of a map,
+/// picked here and there. Two parts never share a file, so each can be read "for the first time".
+fn part_of(files: &[(PathBuf, u64)], part: usize, parts: usize, limit: u64) -> Vec<&(PathBuf, u64)> {
+    let mut groups: Vec<_> = files.chunks(16).collect();
+    // Few files, all large: one at a time, or some parts would stay empty.
+    if groups.len() < parts * 8 {
+        groups = files.chunks(1).collect();
+    }
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    for i in (1..groups.len()).rev() {
+        groups.swap(i, (library::next(&mut rng) % (i as u64 + 1)) as usize);
+    }
+    let (mut out, mut total) = (Vec::new(), 0);
+    for f in groups.into_iter().skip(part).step_by(parts.max(1)).flatten() {
+        if total >= limit {
+            break;
+        }
+        total += f.1.min(PIECE);
+        out.push(f);
+    }
+    out
+}
+
+/// Reads a part of a real game. The digest printed at the end depends on every byte and on the
+/// names, not on the order: equal digests mean that the same data came back.
+fn game(dir: &Path, part: usize, parts: usize, limit: u64, threads: usize) -> u64 {
+    let mut files = Vec::new();
+    walk(dir, &mut files).unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
+    let files = part_of(&files, part, parts, limit);
+    if let Err(e) = os::purge_file_cache() {
+        eprintln!("warning: file cache not purged, times are not cold ({e})");
+    }
+    let (start, tally, digest) = (Instant::now(), Tally { bytes: 0.into(), bad: 0.into() }, AtomicU64::new(0));
+    parallel(&files, threads, |(path, _), buf| {
+        let r = File::open(path).and_then(|f| {
+            let (mut f, mut h) = (f.take(PIECE), seed(&path.to_string_lossy()));
+            loop {
+                let n = f.read(&mut buf[..65536])?;
+                if n == 0 {
+                    return Ok(h);
+                }
+                tally.bytes.fetch_add(n as u64, Relaxed);
+                h = hash(h, &buf[..n]);
+            }
+        });
+        match r {
+            Ok(h) => drop(digest.fetch_add(h, Relaxed)),
+            Err(e) => tally.problem(format_args!("{}: {e}", path.display())),
+        }
+    });
+    let bad = tally.report("game", files.len(), start);
+    println!("digest {:016x}", digest.load(Relaxed));
+    bad
+}
+
+fn hash(h: u64, data: &[u8]) -> u64 {
+    let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(0x9fb2_1c65_1e98_df25).rotate_left(29);
+    let (words, rest) = data.as_chunks::<8>();
+    let rest = rest.iter().fold(data.len() as u64, |r, b| r << 8 | u64::from(*b));
+    mix(words.iter().fold(h, |h, w| mix(h, u64::from_le_bytes(*w))), rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_share_nothing_and_leave_nothing_out() {
+        for count in [40, 5000] {
+            let files: Vec<_> = (0..count).map(|i| (PathBuf::from(i.to_string()), 1 << 20)).collect();
+            let mut seen: Vec<_> = (0..6).flat_map(|p| part_of(&files, p, 6, u64::MAX)).map(|f| f.0.clone()).collect();
+            assert!((0..6).all(|p| !part_of(&files, p, 6, 1 << 20).is_empty()));
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), count);
+            let some = part_of(&files, 1, 6, 3 << 20).len();
+            assert!(some == 3, "{some} files for 3 MiB");
+        }
+    }
+
+    #[test]
+    fn hash_sees_every_byte() {
+        let data: Vec<u8> = (0..1003u32).map(|i| (i * 7) as u8).collect();
+        let whole = hash(1, &data);
+        for i in 0..data.len() {
+            let mut other = data.clone();
+            other[i] ^= 0x10;
+            assert_ne!(hash(1, &other), whole, "byte {i}");
+        }
+    }
 }
