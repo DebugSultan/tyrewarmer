@@ -90,6 +90,22 @@ fn le(b: &[u8], at: usize, len: usize) -> u64 {
     b[at..at + len].iter().rev().fold(0, |v, b| v << 8 | u64::from(*b))
 }
 
+const OURS: &str = "TyreWarm";
+
+/// Vendor, product and serial number of a drive, and its bus. Windows remembers them: this does not
+/// wait for the drive.
+fn describe(f: &File) -> io::Result<([String; 3], u64)> {
+    let mut d = [0; 1024];
+    let n = query(f, StorageDeviceProperty, &mut d)?;
+    // Offsets in STORAGE_DEVICE_DESCRIPTOR.
+    let field = |at: usize| {
+        let start = le(&d, at, 4) as usize;
+        let s: Vec<u8> = if start == 0 { vec![] } else { d[start.min(n)..n].iter().copied().take_while(|c| *c != 0).collect() };
+        String::from_utf8_lossy(&s).trim().to_string()
+    };
+    Ok(([field(12), field(16), field(24)], le(&d, 28, 4)))
+}
+
 fn path(number: u32) -> String {
     format!(r"\\.\PhysicalDrive{number}")
 }
@@ -97,15 +113,7 @@ fn path(number: u32) -> String {
 impl Drive {
     pub fn get(number: u32) -> io::Result<Self> {
         let f = open_device(&path(number), FILE_GENERIC_READ.0)?;
-        let mut d = [0; 1024];
-        let n = query(&f, StorageDeviceProperty, &mut d)?;
-        let field = |at: usize| {
-            let start = le(&d, at, 4) as usize;
-            let s: Vec<u8> = if start == 0 { vec![] } else { d[start.min(n)..n].iter().copied().take_while(|c| *c != 0).collect() };
-            String::from_utf8_lossy(&s).trim().to_string()
-        };
-        // Offsets of VendorId, ProductId and BusType in STORAGE_DEVICE_DESCRIPTOR.
-        let (vendor, product, bus) = (field(12), field(16), le(&d, 28, 4));
+        let ([vendor, product, _], bus) = describe(&f)?;
         let mut length = [0; 8];
         ioctl(&f, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut length)?;
         let mut alignment = [0; 28];
@@ -121,13 +129,19 @@ impl Drive {
             Ok(_) if le(&layout, 0, 4) == 1 => format!("gpt-{:016x}{:016x}", le(&layout, 8, 8), le(&layout, 16, 8)),
             _ => String::new(),
         };
-        Ok(Self { number, id, ours: vendor == "TyreWarm", model: format!("{vendor} {product}").trim().to_string(), size: le(&length, 0, 8), sector, rotates, iscsi: bus == BusTypeiScsi.0 as u64, offline })
+        Ok(Self { number, id, ours: vendor == OURS, model: format!("{vendor} {product}").trim().to_string(), size: le(&length, 0, 8), sector, rotates, iscsi: bus == BusTypeiScsi.0 as u64, offline })
     }
 
     /// The drives of this computer, without those we serve.
     pub fn list() -> Vec<Self> {
         let served = initiator::drives();
         (0..64).filter(|n| !served.contains(n)).filter_map(|n| Self::get(n).ok()).filter(|d| !d.ours).collect()
+    }
+
+    /// Whether Windows still has the drive that we serve, or served, in place of this one.
+    pub fn is_served(e: &Entry) -> bool {
+        let ours = |n: &u32| open_device(&path(*n), 0).and_then(|f| describe(&f)).is_ok_and(|([vendor, _, serial], _)| vendor == OURS && serial == e.id);
+        (0..64).any(|n| ours(&n))
     }
 
     /// The original drive with this identity, never the one we serve. It usually keeps the number

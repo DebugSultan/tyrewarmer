@@ -74,12 +74,7 @@ pub fn install() -> io::Result<()> {
     }
     // The service would do it too, but here the user gets to know what is wrong.
     check_folder()?;
-    // The part of Windows that talks to us. It starts together with our service, if it may.
-    let i = manager.open_service(INITIATOR, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG).map_err(other)?;
-    if i.query_config().map_err(other)?.start_type == ServiceStartType::Disabled {
-        fs::write(was_disabled(), "")?;
-        set_start(&i, false)?;
-    }
+    start_initiator()?;
     if me != target {
         secure::folder(target.parent().unwrap(), secure::READABLE)?;
         fs::copy(&me, &target)?;
@@ -92,7 +87,9 @@ pub fn install() -> io::Result<()> {
         error_control: ServiceErrorControl::Normal,
         executable_path: target,
         launch_arguments: vec!["service".into()],
-        dependencies: vec![ServiceDependency::Service(INITIATOR.into())],
+        // Not even the initiator: if it could not start we would not either, and the drives would
+        // stay offline.
+        dependencies: vec![],
         account_name: None,
         account_password: None,
     };
@@ -145,6 +142,24 @@ pub fn uninstall() -> io::Result<()> {
 pub fn initiator_process() -> Option<u32> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
     manager.open_service(INITIATOR, ServiceAccess::QUERY_STATUS).ok()?.query_status().ok()?.process_id
+}
+
+/// Starts the part of Windows that talks to us, even if something disabled it since last time.
+pub fn start_initiator() -> io::Result<()> {
+    let start = || -> io::Result<()> {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(other)?;
+        let s = manager.open_service(INITIATOR, ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START).map_err(other)?;
+        if s.query_status().map_err(other)?.current_state == ServiceState::Running {
+            return Ok(());
+        }
+        if s.query_config().map_err(other)?.start_type == ServiceStartType::Disabled {
+            fs::write(was_disabled(), "")?;
+            set_start(&s, false)?;
+        }
+        s.start::<&OsStr>(&[]).map_err(other)?;
+        wait(&s, ServiceState::Running)
+    };
+    start().map_err(|e| error(format!("the iSCSI service of Windows ({INITIATOR}) does not start: {e}")))
 }
 
 /// Whether what the service relies on is only in the hands of the administrators.

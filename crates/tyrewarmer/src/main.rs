@@ -57,7 +57,7 @@ Run it from a terminal opened as administrator.";
                 }
                 if force && !install::running() {
                     // Without its help: the drives must come back in any case.
-                    service::give_back()?;
+                    service::give_all_back()?;
                 } else {
                     ask(&Request::DetachAll { force })?;
                 }

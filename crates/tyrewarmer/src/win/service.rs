@@ -29,6 +29,8 @@ static FOLDER_IS_OURS: AtomicBool = AtomicBool::new(false);
 const FIRST_PORT: u16 = 32600;
 /// After this long a login that nobody waits for any more has ended.
 const LOGIN_ENDS: Duration = Duration::from_secs(120);
+/// Times that serving a drive is tried, until it is connected again or the service restarts.
+const ATTEMPTS: u32 = 3;
 /// How long to wait for the programs that look at the disk while it goes away.
 const PATIENT: Duration = Duration::from_secs(30);
 /// Left free on the volume of the copies, so that Windows and programs do not suffer.
@@ -57,7 +59,6 @@ pub fn log(what: impl AsRef<str>) {
 /// A drive being served from the cache.
 struct Served {
     entry: Entry,
-    original: u32,
     hdd: Arc<Raw>,
     cache: Arc<Cache>,
     target: Arc<Target>,
@@ -72,27 +73,59 @@ fn target_name(e: &Entry) -> String {
     format!("iqn.2026-12.tyrewarmer:{}", e.id)
 }
 
+/// Whether Windows let go of the drive we served, for example before a crash. Until then the original
+/// must stay offline: what Windows still has in memory for one would be written over the other.
+fn alone(e: &Entry) -> bool {
+    if !Drive::is_served(e) {
+        return true;
+    }
+    if let Ok(Some(session)) = initiator::session(&target_name(e)) {
+        let _ = initiator::logout(&target_name(e), session, Duration::from_secs(10));
+    }
+    !Drive::is_served(e)
+}
+
+/// Gives the hard drive back to Windows, so that it works on its own. If `persist`, after the next
+/// restart too.
+fn give_back(e: &Entry, d: &Drive, persist: bool) -> io::Result<()> {
+    if !alone(e) {
+        return Err(error(format!("Windows is still using the drive {} through TyreWarmer: wait a minute and try again, or restart the computer", e.letters)));
+    }
+    Drive::set_offline(d.number, false, persist)
+}
+
 impl Served {
-    fn start(entry: &Entry) -> io::Result<Self> {
-        let d = Drive::find(entry).ok_or_else(|| error("the hard drive is not connected"))?;
+    /// Takes the drive from Windows and serves it. `taken` counts how many times that was tried.
+    fn start(entry: &Entry, taken: &mut u32) -> io::Result<Self> {
+        let Some(d) = Drive::find(entry) else {
+            *taken = 0;
+            return Err(error("the hard drive is not connected"));
+        };
+        let slow = |e: io::Error| {
+            // Better a slow drive than none.
+            if let Err(back) = give_back(entry, &d, false) {
+                return error(format!("{e}\n  {back}"));
+            }
+            let letter = entry.letters.split(' ').next_back().unwrap_or_default();
+            error(format!("{e}\n  The drive works without a cache. If this does not go away: tyrewarmer detach {letter} and then attach it again"))
+        };
+        // What it takes first: without it there is no reason to take the drive from who uses it.
+        let ssd = || Raw::file(Path::new(&entry.cache)).map_err(|e| error(format!("cannot open {}: {e}", entry.cache)));
+        let ssd = install::start_initiator().and_then(|()| ssd()).map_err(slow)?;
         if !d.offline {
+            if !alone(entry) {
+                return Err(error("Windows has both the drive and the one that was served: restart the computer"));
+            }
             // Kept across restarts, so that at the next one Windows does not touch it before us.
             Drive::release(d.number, false, true)?;
         }
-        let started = Self::serve(entry, &d);
-        if started.is_err() {
-            // Better a slow drive than none.
-            if let Err(e) = Drive::set_offline(d.number, false, false) {
-                log(format!("{}: cannot give the drive back: {e}", entry.model));
-            }
-        }
-        started
+        *taken += 1;
+        Self::serve(entry, &d, ssd).map_err(slow)
     }
 
-    fn serve(entry: &Entry, d: &Drive) -> io::Result<Self> {
+    fn serve(entry: &Entry, d: &Drive, ssd: Raw) -> io::Result<Self> {
         let begin = Instant::now();
         let hdd = Arc::new(Raw::drive(d)?);
-        let ssd = Raw::file(Path::new(&entry.cache)).map_err(|e| error(format!("cannot open {}: {e}", entry.cache)))?;
         let (cache, start) = Cache::open(hdd.clone(), Arc::new(ssd), &entry.id, Box::new(FailureNote { path: data_folder().join(format!("{}.failed", entry.id)), told: AtomicBool::new(false) }))?;
         log(match start {
             Start::New => format!("{}: new cache", entry.model),
@@ -129,7 +162,7 @@ impl Served {
                 return Err(e);
             }
         };
-        let served = Self { entry: entry.clone(), original: d.number, hdd, cache, target, addr, session, adapter: Drive::adapter(number).ok(), server, helpers };
+        let served = Self { entry: entry.clone(), hdd, cache, target, addr, session, adapter: Drive::adapter(number).ok(), server, helpers };
         if Drive::get(number).is_ok_and(|d| d.offline) {
             if let Err(e) = Drive::set_offline(number, false, false) {
                 served.stop(true, PATIENT)?;
@@ -222,7 +255,7 @@ impl Disk for Shared {
 
 /// Gives the hard drives back to Windows without the service, which cannot start. The files with the
 /// copies are left where they are: who can say if their names are still the ones we wrote.
-pub fn give_back() -> io::Result<()> {
+pub fn give_all_back() -> io::Result<()> {
     if install::check_folder().is_err() {
         // What is written there may come from anyone: the user has to say which ones.
         println!("These drives are offline. If you gave one of them to TyreWarmer, bring it online in Disk Management:");
@@ -230,12 +263,11 @@ pub fn give_back() -> io::Result<()> {
         return Ok(());
     }
     let config = config::load(&Service::config_path()).map_err(|e| error(format!("cannot read which drives are attached ({e}): bring them online in Disk Management, then try again without config.json in {}", data_folder().display())))?;
+    // It is needed to end the sessions left, but not to have the drives back.
+    let _ = install::start_initiator();
     for e in config.disks {
-        if let Ok(Some(session)) = initiator::session(&target_name(&e)) {
-            let _ = initiator::logout(&target_name(&e), session, Duration::from_secs(10));
-        }
         match Drive::find(&e) {
-            Some(d) => Drive::set_offline(d.number, false, true)?,
+            Some(d) => give_back(&e, &d, true)?,
             None => println!("{} is not connected: when it is, bring it online in Disk Management", e.model),
         }
         println!("{} works on its own again. This file can be deleted: {}", e.letters, e.cache);
@@ -256,6 +288,8 @@ pub fn release_all_ports() {
 struct Slot {
     entry: Entry,
     served: Option<Served>,
+    /// How many times in a row the drive was taken from Windows and could not be served.
+    taken: u32,
     problem: String,
 }
 
@@ -274,7 +308,7 @@ impl Service {
         install::check_folder()?;
         FOLDER_IS_OURS.store(true, SeqCst);
         let config = config::load(&Self::config_path())?;
-        let slots = config.disks.into_iter().map(|entry| Slot { entry, served: None, problem: "starting".into() }).collect();
+        let slots = config.disks.into_iter().map(|entry| Slot { entry, served: None, taken: 0, problem: "starting".into() }).collect();
         Ok(Arc::new(Self { slots: Mutex::new(slots), leftover: Mutex::new(config.leftover), since: Instant::now(), seen: Mutex::default(), stopping: Mutex::new(false), wake: Condvar::new() }))
     }
 
@@ -349,10 +383,13 @@ impl Service {
                 log(format!("{}: disconnected", s.entry.model));
                 let _ = served.stop(false, Duration::ZERO);
             }
-            if s.served.is_none() {
-                match Served::start(&s.entry) {
+            // Every attempt takes the drive away for a moment: not forever, if it never works.
+            let enough = s.taken >= ATTEMPTS && Drive::find(&s.entry).is_some_and(|d| !d.offline);
+            if s.served.is_none() && !enough {
+                match Served::start(&s.entry, &mut s.taken) {
                     Ok(served) => {
                         s.served = Some(served);
+                        s.taken = 0;
                         s.problem.clear();
                     }
                     Err(e) => {
@@ -423,8 +460,8 @@ impl Service {
             e
         };
         // Written before touching the drive: if the power goes now, the next start takes over.
-        slots.push(Slot { entry: entry.clone(), served: None, problem: String::new() });
-        let started = self.save(&slots).and_then(|()| Served::start(&entry));
+        slots.push(Slot { entry: entry.clone(), served: None, taken: 0, problem: String::new() });
+        let started = self.save(&slots).and_then(|()| Served::start(&entry, &mut 0));
         match started {
             Ok(served) => slots.last_mut().unwrap().served = Some(served),
             Err(e) => {
@@ -432,7 +469,7 @@ impl Service {
                 self.leftover.lock().unwrap().push((target_name(&entry), port));
                 let _ = self.save(&slots);
                 if let Some(d) = Drive::find(&entry) {
-                    let _ = Drive::set_offline(d.number, false, true);
+                    let _ = give_back(&entry, &d, true);
                 }
                 return Err(undo(e));
             }
@@ -459,6 +496,8 @@ impl Service {
 
     fn detach(&self, letter: Option<&str>, force: bool) -> io::Result<String> {
         let mut slots = self.slots.lock().unwrap();
+        // To end the sessions. If it does not start, the drives are taken away in another manner.
+        let _ = install::start_initiator();
         let mut done = Vec::new();
         while let Some(i) = slots.iter().position(|s| letter.is_none_or(|l| s.letters().split(' ').any(|x| x.eq_ignore_ascii_case(l.trim_end_matches('\\'))))) {
             let s = &mut slots[i];
@@ -468,11 +507,10 @@ impl Service {
                     s.served = Some(served);
                     return Err(e);
                 }
-                let original = served.original;
                 served.stop(true, PATIENT)?;
-                Drive::set_offline(original, false, true)?;
-            } else if let Some(d) = Drive::find(&s.entry) {
-                Drive::set_offline(d.number, false, true)?;
+            }
+            if let Some(d) = Drive::find(&s.entry) {
+                give_back(&s.entry, &d, true)?;
             }
             self.leftover.lock().unwrap().push((target_name(&s.entry), s.entry.port));
             if let Err(e) = fs::remove_file(&s.entry.cache) {
