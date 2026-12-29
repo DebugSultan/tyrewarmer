@@ -42,6 +42,9 @@ const MIN_LINE: u64 = 64 << 10;
 /// One bit for each region of the drive.
 const MARKS: usize = PAGE;
 const MIN_REGION: u64 = 1 << 20;
+/// How many more to mark when they are being written one after the other. Each mark waits for the
+/// SSD, that is slow to answer while it is also taking the new copies.
+const AHEAD: u32 = 7;
 /// Offsets on the SSD.
 const MARKS_AT: u64 = PAGE as u64;
 const WITNESS_AT: u64 = MARKS_AT + MARKS as u64;
@@ -181,6 +184,17 @@ struct Marks {
 struct Region {
     active: u32,
     last: Instant,
+}
+
+impl Marks {
+    /// Whether it was not marked yet.
+    fn set(&mut self, r: u32) -> bool {
+        self.regions.entry(r).or_insert(Region { active: 0, last: Instant::now() });
+        let (byte, bit) = (r as usize / 8, 1 << (r % 8));
+        let new = self.bits[byte] & bit == 0;
+        self.bits[byte] |= bit;
+        new
+    }
 }
 
 #[derive(Default)]
@@ -970,12 +984,16 @@ impl Cache {
     fn begin_write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut marks = self.marks.lock().unwrap();
         let mut new = false;
-        for r in self.regions(offset, data.len() as u64) {
-            let region = marks.regions.entry(r).or_insert(Region { active: 0, last: Instant::now() });
-            region.active += 1;
-            let (byte, bit) = (r as usize / 8, 1 << (r % 8));
-            new |= marks.bits[byte] & bit == 0;
-            marks.bits[byte] |= bit;
+        let written = self.regions(offset, data.len() as u64);
+        for r in written.clone() {
+            new |= marks.set(r);
+            marks.regions.get_mut(&r).expect("just marked").active += 1;
+        }
+        if new && written.start > 0 && marks.regions.contains_key(&(written.start - 1)) {
+            let end = self.regions(0, self.hdd.len()).end;
+            for r in written.end..end.min(written.end + AHEAD) {
+                marks.set(r);
+            }
         }
         if new && self.working() {
             self.save_marks(&marks)?;

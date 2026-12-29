@@ -60,6 +60,7 @@ pub struct Sim {
     pub pause: AtomicU32,
     /// And every write.
     pub write_pause: AtomicU32,
+    pub flushes: AtomicU32,
 }
 pub struct Inner {
     pub now: Vec<u8>,
@@ -69,7 +70,7 @@ pub struct Inner {
 
 impl Sim {
     pub fn new(data: Vec<u8>, power: &Arc<Power>) -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(Inner { safe: data.clone(), now: data, pending: vec![] }), power: power.clone(), fail: false.into(), read_only: false.into(), refused: 0.into(), bad: u32::MAX.into(), slow: false.into(), pause: 0.into(), write_pause: 0.into() })
+        Arc::new(Self { inner: Mutex::new(Inner { safe: data.clone(), now: data, pending: vec![] }), power: power.clone(), fail: false.into(), read_only: false.into(), refused: 0.into(), bad: u32::MAX.into(), slow: false.into(), pause: 0.into(), write_pause: 0.into(), flushes: 0.into() })
     }
     /// What is left after the power went.
     pub fn after_crash(&self, rng: &mut Rng) -> Vec<u8> {
@@ -141,6 +142,7 @@ impl Disk for Sim {
     }
     fn flush(&self) -> io::Result<()> {
         self.power.use_one()?;
+        self.flushes.fetch_add(1, SeqCst);
         if self.fail.load(SeqCst) {
             self.refused.fetch_add(1, SeqCst);
             return Err(io::ErrorKind::Other.into());

@@ -460,6 +460,28 @@ fn a_power_failure_does_not_empty_the_cache() {
 }
 
 #[test]
+fn a_long_write_seldom_waits_for_the_ssd() {
+    let mut rng = Rng(11);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    let before = m.ssd.flushes.load(SeqCst);
+    for piece in 0..64 {
+        m.cache.write((24 * MB + piece * (MB >> 2)) as u64, &vec![piece as u8 + 1; MB >> 2]).unwrap();
+    }
+    let waits = m.ssd.flushes.load(SeqCst) - before;
+    assert!(waits <= 4, "{waits} waits to write 16 regions");
+    // Those marked ahead protect as well, and are not marked for ever.
+    let (hdd, ssd) = m.crash(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.compare(&format!("after the power failure {:?}", m.start));
+    m.cache.maintain(Duration::ZERO).unwrap();
+    let before = m.ssd.flushes.load(SeqCst);
+    m.cache.write(30 * MB as u64, &[1; 4096]).unwrap();
+    assert_eq!(m.ssd.flushes.load(SeqCst) - before, 1, "it has to be marked again");
+    drop(m.close());
+}
+
+#[test]
 fn a_mark_is_removed_only_after_everything_it_protects_is_durable() {
     let mut rng = Rng(8);
     let (hdd, ssd) = warm(&mut rng);
