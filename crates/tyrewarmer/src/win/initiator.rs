@@ -96,7 +96,7 @@ pub fn recover(target: &str, port: u16, patience: Duration) -> io::Result<Option
             [f] if f.reaches(port) => return Ok(Some(f.session)),
             [f] if f.may_reach(port) && Instant::now() < end_at => std::thread::sleep(Duration::from_millis(50)),
             _ if end(target, Duration::from_secs(10)) => return Ok(None),
-            _ => return Err(error("Windows does not let go of an old connection: restart the computer")),
+            _ => return Err(error("Windows does not let go of an old connection yet. If this does not go away, restart the computer")),
         }
     }
 }
