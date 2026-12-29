@@ -1,13 +1,13 @@
 //! Physical drives and the volumes on them.
 
 use super::{error, initiator, text, wide};
-use crate::{buf::Buf, config::Entry, disk};
+use crate::{buf::Buf, config::Entry, disk::Disk};
 use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
     io, mem,
     os::windows::{
-        fs::OpenOptionsExt,
+        fs::{FileExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
@@ -41,6 +41,8 @@ pub struct Drive {
     pub iscsi: bool,
     /// Served by TyreWarmer.
     pub ours: bool,
+    /// Whether its volumes are spread by Windows over several drives, or could be.
+    pub pooled: bool,
     pub offline: bool,
 }
 
@@ -51,6 +53,30 @@ pub struct Volume {
     /// `D:`, or empty.
     pub letter: String,
     pub drives: Vec<u32>,
+    /// Where it begins on the first of them, and its length there.
+    pub place: (u64, u64),
+}
+
+/// The content of a volume as its file system sees it, even if it is encrypted. To read only.
+pub struct Content {
+    volume: File,
+    len: u64,
+}
+
+impl Disk for Content {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let n = self.volume.seek_read(buf, offset)?;
+        if n == buf.len() { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
+    }
+    fn write(&self, _: u64, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn open_device(path: &str, access: u32) -> io::Result<File> {
@@ -129,7 +155,15 @@ impl Drive {
             Ok(_) if le(&layout, 0, 4) == 1 => format!("gpt-{:016x}{:016x}", le(&layout, 8, 8), le(&layout, 16, 8)),
             _ => String::new(),
         };
-        Ok(Self { number, id, ours: vendor == OURS, model: format!("{vendor} {product}").trim().to_string(), size: le(&length, 0, 8), sector, rotates, iscsi: bus == BusTypeiScsi.0 as u64, offline })
+        // In DRIVE_LAYOUT_INFORMATION_EX, the partitions and the type of each. The types are those of
+        // dynamic disks, on MBR and on GPT.
+        const DYNAMIC: [u64; 2] = [0x42e0_7e8f_5808_c8aa, 0x4f62_1431_af9b_60a0];
+        let pooled = bus == BusTypeSpaces.0 as u64
+            || (0..le(&layout, 4, 4) as usize).map_while(|n| layout.get(48 + n * 144..192 + n * 144)).any(|p| match le(p, 0, 4) {
+                0 => p[32] == 0x42,
+                _ => DYNAMIC.contains(&le(p, 32, 8)),
+            });
+        Ok(Self { number, id, pooled, ours: vendor == OURS, model: format!("{vendor} {product}").trim().to_string(), size: le(&length, 0, 8), sector, rotates, iscsi: bus == BusTypeiScsi.0 as u64, offline })
     }
 
     /// The drives of this computer, without those we serve.
@@ -233,7 +267,7 @@ impl Volume {
         let ok = unsafe { GetVolumePathNamesForVolumeNameW(PCWSTR(root.as_ptr()), Some(&mut paths), &mut len).is_ok() };
         let first = if ok { text(&paths) } else { String::new() };
         let letter = if first.len() == 3 && first.ends_with(":\\") { first[..2].to_uppercase() } else { String::new() };
-        Some(Self { name: name.to_string(), letter, drives })
+        Some(Self { name: name.to_string(), letter, drives, place: (le(&b, 16, 8), le(&b, 24, 8)) })
     }
 
     /// Name in the kernel, like `\Device\HarddiskVolume1`.
@@ -241,6 +275,11 @@ impl Volume {
         let (name, mut target) = (wide(self.name.trim_start_matches(r"\\?\")), [0u16; 512]);
         // SAFETY: `name` is terminated.
         (unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) } > 0).then(|| text(&target))
+    }
+
+    /// Fails to read as long as the volume is locked.
+    pub fn content(&self) -> io::Result<Content> {
+        Ok(Content { volume: open_device(&self.name, FILE_GENERIC_READ.0)?, len: self.place.1 })
     }
 
     /// Writes down everything still in memory. Until then, or for minutes, the space of deleted
@@ -353,7 +392,7 @@ impl Raw {
     }
 }
 
-impl disk::Disk for Raw {
+impl Disk for Raw {
     fn len(&self) -> u64 {
         self.len
     }

@@ -1,6 +1,15 @@
 //! Which line of the hard drive is in which slot of the SSD, and which slot to reuse next.
 //!
 //! A *line* is a fixed size piece of the hard drive, a *slot* the space for one on the SSD.
+//!
+//! What was used once is not worth much: an antivirus, the check of a game or a copy pass over
+//! everything, once. So the lines used again, some time later, are *kept* apart, and the others
+//! compete among themselves for what is left, which is never less than a quarter of the SSD.
+//!
+//! When the SSD is small a line may lose its slot before its second use. So the lines lost not long
+//! ago are remembered, and if one is needed again it is kept at once. `examples/sizing.rs` compares
+//! rules: against the plain least recently used, this one is worth 8 points more when something
+//! passes over the drive now and then, and about the same when nothing does.
 
 use rustc_hash::FxHashMap;
 
@@ -8,12 +17,25 @@ pub const NONE: u32 = u32::MAX;
 /// Entries in one page of the index on the SSD.
 pub const PER_PAGE: usize = crate::buf::PAGE / ENTRY;
 const ENTRY: usize = 16;
+/// Set in an entry on the SSD, next to the line, if the line is kept.
+const KEPT: u32 = 1 << 31;
+/// Lines that can be told apart.
+pub const MOST_LINES: u32 = KEPT - 1;
+/// Seconds between two uses for the second to count: shorter ones are parts of the same reading.
+const LATER: u32 = 600;
+/// Part of the slots that lines used once can always have.
+const ONCE: usize = 4;
+/// Size of one lost line on the SSD.
+const LOST: usize = 8;
+/// Places where a lost line can be: the oldest there is forgotten.
+const GROUP: usize = 4;
 
 #[derive(Clone)]
 struct Slot {
     line: u32,
-    /// Seconds, only to restore the order after a restart.
+    /// Seconds: when it was used last if it is kept, otherwise when it was read from the drive.
     used: u32,
+    kept: bool,
     sum: u64,
     newer: u32,
     older: u32,
@@ -33,26 +55,44 @@ pub struct Index {
     slots: Vec<Slot>,
     by_line: FxHashMap<u32, u32>,
     free: Vec<u32>,
+    /// Lines used once, and lines that are kept.
+    lists: [List; 2],
+    /// Lines that lost their slot, in groups that depend on the line, with what `losses` was.
+    /// It is only a hint: a wrong one keeps a line that is not worth it.
+    lost: Vec<(u32, u32)>,
+    /// How many lines lost their slot until now.
+    losses: u32,
+    dirty: Vec<bool>,
+}
+
+/// Slots from the most to the least recently used.
+#[derive(Clone, Copy)]
+struct List {
     newest: u32,
     oldest: u32,
-    dirty: Vec<bool>,
+    len: u32,
 }
 
 impl Index {
     pub fn new(slots: u32) -> Self {
-        let empty = Slot { line: NONE, used: 0, sum: 0, newer: NONE, older: NONE, pins: 0, verified: false };
+        let empty = Slot { line: NONE, used: 0, kept: false, sum: 0, newer: NONE, older: NONE, pins: 0, verified: false };
         Self {
             slots: vec![empty; slots as usize],
             by_line: FxHashMap::default(),
             free: (0..slots).rev().collect(),
-            newest: NONE,
-            oldest: NONE,
+            lists: [List { newest: NONE, oldest: NONE, len: 0 }; 2],
+            lost: vec![(NONE, 0); Self::lost_len(slots) / LOST],
+            losses: 0,
             dirty: vec![false; (slots as usize).div_ceil(PER_PAGE)],
         }
     }
 
     pub fn len(&self) -> usize {
         self.by_line.len()
+    }
+
+    pub fn slots(&self) -> u32 {
+        self.slots.len() as u32
     }
 
     pub fn is_empty(&self) -> bool {
@@ -64,37 +104,45 @@ impl Index {
     }
 
     fn unlink(&mut self, slot: u32) {
-        let (newer, older) = (self.slots[slot as usize].newer, self.slots[slot as usize].older);
+        let s = &self.slots[slot as usize];
+        let (newer, older, list) = (s.newer, s.older, usize::from(s.kept));
+        self.lists[list].len -= 1;
         match newer {
-            NONE => self.newest = older,
+            NONE => self.lists[list].newest = older,
             n => self.slots[n as usize].older = older,
         }
         match older {
-            NONE => self.oldest = newer,
+            NONE => self.lists[list].oldest = newer,
             o => self.slots[o as usize].newer = newer,
         }
     }
 
     fn link_newest(&mut self, slot: u32) {
-        let old = self.newest;
         let s = &mut self.slots[slot as usize];
-        (s.newer, s.older) = (NONE, old);
-        match old {
-            NONE => self.oldest = slot,
+        let list = &mut self.lists[usize::from(s.kept)];
+        (s.newer, s.older) = (NONE, list.newest);
+        list.len += 1;
+        match std::mem::replace(&mut list.newest, slot) {
+            NONE => list.oldest = slot,
             o => self.slots[o as usize].newer = slot,
         }
-        self.newest = slot;
     }
 
     /// Finds a line and pins its slot: the caller must [`Index::unpin`] it.
     pub fn lookup(&mut self, line: u32, now: u32) -> Option<Hit> {
         let slot = *self.by_line.get(&line)?;
-        if self.newest != slot {
+        let s = &self.slots[slot as usize];
+        let again = !s.kept && now.saturating_sub(s.used) >= LATER;
+        if again || self.lists[usize::from(s.kept)].newest != slot {
             self.unlink(slot);
+            self.slots[slot as usize].kept |= again;
             self.link_newest(slot);
         }
+        // Written down at the first change only: the order in between is not worth the writes.
+        self.dirty[slot as usize / PER_PAGE] |= again;
         let s = &mut self.slots[slot as usize];
-        s.used = now;
+        // The clock may have been set back.
+        s.used = if s.kept { now } else { s.used.min(now) };
         s.pins += 1;
         Some(Hit { slot, sum: s.sum, verified: s.verified })
     }
@@ -136,7 +184,7 @@ impl Index {
         if let Some(slot) = self.by_line.remove(&line) {
             self.unlink(slot);
             let s = &mut self.slots[slot as usize];
-            (s.line, s.verified) = (NONE, false);
+            (s.line, s.kept, s.verified) = (NONE, false, false);
             self.dirty[slot as usize / PER_PAGE] = true;
             if self.slots[slot as usize].pins == 0 {
                 self.free.push(slot);
@@ -144,14 +192,65 @@ impl Index {
         }
     }
 
-    /// A pinned slot to write a new line to, taken from the least recently used if none is free.
+    /// Where a lost line can be.
+    fn places(&self, line: u32) -> std::ops::Range<usize> {
+        let groups = self.lost.len() / GROUP;
+        let n = ((u64::from(line.wrapping_mul(0x9e37_79b1)) * groups as u64) >> 32) as usize;
+        n * GROUP..(n + 1) * GROUP
+    }
+
+    fn lose(&mut self, line: u32) {
+        self.losses = self.losses.wrapping_add(1);
+        let (now, places) = (self.losses, self.places(line));
+        let forgotten = self.lost[places].iter_mut().max_by_key(|(l, when)| (*l == NONE || *l == line, now.wrapping_sub(*when)));
+        *forgotten.unwrap() = (line, now);
+    }
+
+    /// Whether a line lost its slot so recently that it would still have it, if the lines used once
+    /// had the whole SSD. Otherwise new habits could not take the place of the old ones.
+    fn was_lost(&self, line: u32) -> bool {
+        let reach = self.slots.len() - self.slots.len() / ONCE;
+        self.lost[self.places(line)].iter().any(|(l, when)| *l == line && self.losses.wrapping_sub(*when) as usize <= reach)
+    }
+
+    /// Bytes that the lost lines take on the SSD.
+    pub fn lost_len(slots: u32) -> usize {
+        ((slots as usize).next_power_of_two() * LOST).next_multiple_of(crate::buf::PAGE)
+    }
+
+    pub fn save_lost(&self, out: &mut [u8]) {
+        out.fill(0);
+        for ((line, when), out) in self.lost.iter().zip(out.as_chunks_mut::<LOST>().0) {
+            out[..4].copy_from_slice(&line.wrapping_add(1).to_le_bytes());
+            out[4..].copy_from_slice(&when.to_le_bytes());
+        }
+    }
+
+    pub fn load_lost(&mut self, from: &[u8]) {
+        for (l, e) in self.lost.iter_mut().zip(from.as_chunks::<LOST>().0) {
+            let word = |at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap());
+            *l = (word(0).wrapping_sub(1), word(4));
+        }
+        self.losses = self.lost.iter().filter(|l| l.0 != NONE).map(|l| l.1).max().unwrap_or(0);
+    }
+
+    /// The least recently used slot of a list that is not pinned.
+    fn oldest(&self, list: usize) -> Option<u32> {
+        let mut slot = self.lists[list].oldest;
+        while slot != NONE && self.slots[slot as usize].pins > 0 {
+            slot = self.slots[slot as usize].newer;
+        }
+        (slot != NONE).then_some(slot)
+    }
+
+    /// A pinned slot to write a new line to. If none is free, one is taken from the lines used once,
+    /// unless they are few already.
     pub fn allocate(&mut self) -> Option<u32> {
         if self.free.is_empty() {
-            let mut slot = self.oldest;
-            while slot != NONE && self.slots[slot as usize].pins > 0 {
-                slot = self.slots[slot as usize].newer;
-            }
-            let line = self.slots.get(slot as usize)?.line;
+            let first = usize::from(self.lists[0].len <= (self.slots.len() / ONCE) as u32);
+            let slot = self.oldest(first).or_else(|| self.oldest(1 - first))?;
+            let line = self.slots[slot as usize].line;
+            self.lose(line);
             self.remove(line);
         }
         let slot = self.free.pop()?;
@@ -162,8 +261,9 @@ impl Index {
     /// Makes `line` available from an allocated slot whose data has been written, and unpins it.
     pub fn commit(&mut self, slot: u32, line: u32, sum: u64, now: u32) {
         self.remove(line);
+        let kept = self.was_lost(line);
         let s = &mut self.slots[slot as usize];
-        (s.line, s.sum, s.used, s.verified) = (line, sum, now, true);
+        (s.line, s.sum, s.used, s.kept, s.verified) = (line, sum, now, kept, true);
         s.pins -= 1;
         self.by_line.insert(line, slot);
         self.link_newest(slot);
@@ -197,7 +297,7 @@ impl Index {
         page.fill(0);
         for (s, out) in self.slots[n * PER_PAGE..].iter().zip(page.chunks_exact_mut(ENTRY)) {
             if s.line != NONE {
-                out[..4].copy_from_slice(&(s.line + 1).to_le_bytes());
+                out[..4].copy_from_slice(&((s.line + 1) | if s.kept { KEPT } else { 0 }).to_le_bytes());
                 out[4..8].copy_from_slice(&s.used.to_le_bytes());
                 out[8..].copy_from_slice(&s.sum.to_le_bytes());
             }
@@ -212,19 +312,19 @@ impl Index {
         let mut found = Vec::new();
         for (slot, e) in pages.as_chunks::<ENTRY>().0.iter().take(slots as usize).enumerate() {
             let word = |at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap());
-            if word(0) != 0 {
-                found.push((word(4), slot as u32, word(0) - 1, u64::from_le_bytes(e[8..].try_into().unwrap())));
+            if word(0) & !KEPT != 0 {
+                found.push((word(4), slot as u32, (word(0) & !KEPT) - 1, word(0) & KEPT != 0, u64::from_le_bytes(e[8..].try_into().unwrap())));
             }
         }
         found.sort_unstable();
         let mut taken = vec![false; slots as usize];
-        for (used, slot, line, sum) in found {
-            if line == NONE || !keep(line) || index.by_line.contains_key(&line) {
+        for (used, slot, line, kept, sum) in found {
+            if !keep(line) || index.by_line.contains_key(&line) {
                 index.dirty[slot as usize / PER_PAGE] = true;
                 continue;
             }
             let s = &mut index.slots[slot as usize];
-            (s.line, s.sum, s.used) = (line, sum, used);
+            (s.line, s.sum, s.used, s.kept) = (line, sum, used, kept);
             index.by_line.insert(line, slot);
             index.link_newest(slot);
             taken[slot as usize] = true;
@@ -263,6 +363,69 @@ mod tests {
         put(&mut i, 4);
         assert!(i.contains(1) && !i.contains(2) && i.contains(3) && i.contains(4));
         assert_eq!(i.len(), 3);
+    }
+
+    fn use_at(i: &mut Index, line: u32, now: u32) -> bool {
+        match i.lookup(line, now) {
+            Some(hit) => i.unpin(hit.slot),
+            None => {
+                let slot = i.allocate().unwrap();
+                i.commit(slot, line, 0, now);
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn passing_over_everything_does_not_drop_what_is_used_again() {
+        let mut i = Index::new(100);
+        (0..60).for_each(|l| assert!(!use_at(&mut i, l, 0)));
+        (0..60).for_each(|l| assert!(use_at(&mut i, l, LATER)));
+        // Each line more than once, as who reads a little at a time does.
+        (1000..5000).for_each(|l| (0..3).for_each(|n| assert_eq!(use_at(&mut i, l, LATER + n), n > 0)));
+        assert!((0..60).all(|l| i.contains(l)));
+        // What was used again only at once was not kept: the last ones are there, and only those.
+        assert!((4960..5000).all(|l| i.contains(l)) && i.len() == 100);
+    }
+
+    #[test]
+    fn new_habits_replace_the_old_ones() {
+        let mut i = Index::new(100);
+        for n in 0..3 {
+            (0..90).for_each(|l| _ = use_at(&mut i, l, n * LATER));
+        }
+        for n in 3..10 {
+            (200..290).for_each(|l| _ = use_at(&mut i, l, n * LATER));
+        }
+        let left = (200..290).filter(|l| i.contains(*l)).count();
+        assert!(left >= 85, "{left} of 90");
+    }
+
+    #[test]
+    fn what_was_lost_and_comes_back_is_kept_even_after_a_restart() {
+        let mut i = Index::new(100);
+        (0..130).for_each(|l| assert!(!use_at(&mut i, l, 0))); // the first 30 were lost
+        let mut lost = vec![1; Index::lost_len(100)];
+        i.save_lost(&mut lost);
+        let mut i = Index::load(100, &dump(&mut i), |_| true);
+        i.load_lost(&lost);
+        (0..30).for_each(|l| assert!(!use_at(&mut i, l, 1)));
+        let mut i = Index::load(100, &dump(&mut i), |_| true);
+        (1000..2000).for_each(|l| assert!(!use_at(&mut i, l, 2)));
+        assert!((0..30).filter(|l| i.contains(*l)).count() >= 25); // some took the place of others
+        i.load_lost(&vec![0xff; lost.len()]); // nonsense is harmless
+        assert!(!use_at(&mut i, 3000, 3));
+    }
+
+    #[test]
+    fn a_clock_set_back_is_not_a_problem() {
+        let mut i = Index::new(100);
+        assert!(!use_at(&mut i, 1, 2_000_000_000));
+        assert!(use_at(&mut i, 1, 1000));
+        assert!(use_at(&mut i, 1, 1000 + LATER));
+        (2..500).for_each(|l| assert!(!use_at(&mut i, l, 2000)));
+        assert!(i.contains(1));
     }
 
     #[test]

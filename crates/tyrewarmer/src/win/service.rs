@@ -178,6 +178,25 @@ impl Served {
     }
 
     /// Unmounts the volumes. Until this succeeds nothing else is touched.
+    /// Volumes that can be reached by a letter, with whether their copies survive a restart.
+    fn volumes(&self) -> Vec<(Volume, bool)> {
+        let (Ok(number), covered) = (self.number(), self.cache.covered()) else { return vec![] };
+        let mine = Volume::list().into_iter().filter(|v| v.drives == [number] && !v.letter.is_empty());
+        mine.map(|v| { let kept = covered.iter().any(|c| c.0 == v.place.0); (v, kept) }).collect()
+    }
+
+    /// An encrypted volume can be watched only from when it is unlocked.
+    fn learn(&self) {
+        if self.cache.locked().is_empty() {
+            return;
+        }
+        for (v, _) in self.volumes().iter().filter(|(v, _)| self.cache.locked().iter().any(|l| l.0 == v.place.0)) {
+            if v.content().and_then(|c| self.cache.learn(v.place.0, &c)).is_ok() {
+                log(format!("{}: {} was unlocked, its copies are kept from now on", self.entry.model, v.letter));
+            }
+        }
+    }
+
     fn unmount(&self, force: bool) -> io::Result<()> {
         match self.number() {
             Ok(n) => Drive::release(n, force, false),
@@ -373,7 +392,7 @@ impl Service {
         self.wake.notify_all();
     }
 
-    /// Starts what is not served yet, and notices the drives that went away.
+    /// Starts what is not served yet, looks at the volumes unlocked in the meantime, and notices the drives that went away.
     fn check(&self) {
         let mut slots = self.slots.lock().unwrap();
         self.release_ports(&slots);
@@ -382,6 +401,9 @@ impl Service {
                 let served = s.served.take().unwrap();
                 log(format!("{}: disconnected", s.entry.model));
                 let _ = served.stop(false, Duration::ZERO);
+            }
+            if let Some(served) = &s.served {
+                served.learn();
             }
             // Every attempt takes the drive away for a moment: not forever, if it never works.
             let enough = s.taken >= ATTEMPTS && Drive::find(&s.entry).is_some_and(|d| !d.offline);
@@ -441,6 +463,9 @@ impl Service {
         }
         if d.id.is_empty() {
             return refuse("it has no partition table");
+        }
+        if d.pooled {
+            return refuse("it is a dynamic disk or part of a storage pool");
         }
         if d.sector != 512 {
             return refuse("its sectors are not of 512 bytes");
@@ -538,7 +563,8 @@ impl Slot {
         if now.is_empty() { self.entry.letters.clone() } else { now }
     }
     fn status(&self) -> DiskStatus {
-        DiskStatus { model: self.entry.model.clone(), letters: self.letters(), cache: self.entry.cache.clone(), problem: self.problem.clone(), stats: self.served.as_ref().map(|s| s.cache.stats()) }
+        let forgotten: Vec<String> = self.served.iter().flat_map(|s| s.volumes()).filter(|(_, kept)| !kept).map(|(v, _)| v.letter).collect();
+        DiskStatus { model: self.entry.model.clone(), letters: self.letters(), cache: self.entry.cache.clone(), problem: self.problem.clone(), forgotten: forgotten.join(" "), stats: self.served.as_ref().map(|s| s.cache.stats()) }
     }
 }
 

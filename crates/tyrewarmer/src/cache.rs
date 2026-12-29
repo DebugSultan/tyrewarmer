@@ -17,7 +17,7 @@ use crate::{
     disk::Disk,
     index::Index,
     turns::Turns,
-    witness::{self, Witness},
+    witness::{self, Encrypted, Witness},
 };
 use rustc_hash::FxHashMap;
 use std::{
@@ -34,7 +34,7 @@ use std::{
 };
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
-const MAGIC: &[u8; 8] = b"TYREWRM1";
+const MAGIC: &[u8; 8] = b"TYREWRM2";
 /// The index stays under ~100 MB of memory: larger caches use larger lines.
 const MAX_SLOTS: u64 = 2 << 20;
 const MIN_LINE: u64 = 64 << 10;
@@ -86,6 +86,7 @@ pub struct Cache {
     id: u64,
     line: u64,
     region: u64,
+    lost_at: u64,
     data_at: u64,
     state: Mutex<State>,
     fill_ready: Condvar,
@@ -252,6 +253,7 @@ struct Layout {
     line: u64,
     region: u64,
     slots: u32,
+    lost_at: u64,
     data_at: u64,
 }
 
@@ -262,13 +264,14 @@ fn layout(ssd: u64, hdd: u64) -> io::Result<Layout> {
     }
     let slots = (ssd / line) as u32;
     let index = (slots as u64).div_ceil(crate::index::PER_PAGE as u64) * PAGE as u64;
-    let data_at = (INDEX_AT + index).next_multiple_of(1 << 20);
+    let lost_at = INDEX_AT + index;
+    let data_at = (lost_at + Index::lost_len(slots) as u64).next_multiple_of(1 << 20);
     let slots = (ssd.saturating_sub(data_at) / line).min(u64::from(slots)) as u32;
     let region = hdd.div_ceil(MARKS as u64 * 8).next_power_of_two().max(MIN_REGION);
-    if slots < 16 || hdd / line >= u64::from(u32::MAX) - 1 {
+    if slots < 16 || hdd / line >= u64::from(crate::index::MOST_LINES) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "cache too small or drive too large"));
     }
-    Ok(Layout { line, region, slots, data_at })
+    Ok(Layout { line, region, slots, lost_at, data_at })
 }
 
 impl Cache {
@@ -280,7 +283,7 @@ impl Cache {
         let field = |n: usize| u64::from_le_bytes(head[8 + n * 8..16 + n * 8].try_into().unwrap());
         let valid = head[..8] == *MAGIC && field(6) == xxh3_64(&head[..56]);
         let same = valid && [field(1), field(2), field(3), field(4)] == [hdd.len(), l.line, u64::from(l.slots), xxh3_64(serial.as_bytes())];
-        let (mut start, mut id, mut index) = (Start::New, field(0), None);
+        let (mut start, mut id, mut index, mut encrypted) = (Start::New, field(0), None, vec![]);
         let mut marks = vec![0; MARKS];
         if memory.failed() {
             start = Start::Failed;
@@ -288,7 +291,8 @@ impl Cache {
             let mut saved = Buf::new(witness::AREA);
             ssd.read(WITNESS_AT, &mut saved)?;
             start = Start::Changed;
-            if let Some(covered) = Witness::verify(&*hdd, &saved) {
+            if let Some((covered, known)) = Witness::verify(&*hdd, &saved) {
+                encrypted = known;
                 let mut m = Buf::new(MARKS);
                 ssd.read(MARKS_AT, &mut m)?;
                 marks.copy_from_slice(&m);
@@ -299,7 +303,10 @@ impl Cache {
                     let marked = (a / l.region..b.div_ceil(l.region)).any(|r| marks.get(r as usize / 8).is_none_or(|m| m >> (r % 8) & 1 == 1));
                     !marked && covered.iter().any(|(from, to)| a >= *from && b <= *to)
                 };
-                let i = Index::load(l.slots, &pages, good);
+                let mut i = Index::load(l.slots, &pages, good);
+                let mut lost = Buf::new(Index::lost_len(l.slots));
+                ssd.read(l.lost_at, &mut lost)?;
+                i.load_lost(&lost);
                 start = Start::Kept { lines: i.len(), clean: marks.iter().all(|m| *m == 0) };
                 index = Some(i);
             }
@@ -323,7 +330,7 @@ impl Cache {
             // Only now that the old copies are gone for good.
             memory.set_failed(false)?;
         }
-        let witness = Witness::observe(&*hdd)?;
+        let witness = Witness::observe(&*hdd, &encrypted)?;
         let regions = (0..MARKS as u32 * 8).filter(|r| marks[*r as usize / 8] >> (r % 8) & 1 == 1);
         let regions = regions.map(|r| (r, Region { active: 0, last: Instant::now() })).collect();
         let cache = Arc::new(Self {
@@ -341,6 +348,7 @@ impl Cache {
             id,
             line: l.line,
             region: l.region,
+            lost_at: l.lost_at,
             data_at: l.data_at,
             hdd,
             ssd,
@@ -804,6 +812,33 @@ impl Cache {
         self.ssd.write(MARKS_AT, &b)
     }
 
+    /// Encrypted partitions, in bytes, whose copies do not survive a restart until they are unlocked
+    /// and [`Cache::learn`] is called.
+    pub fn locked(&self) -> Vec<(u64, u64)> {
+        self.witness.lock().unwrap().locked.clone()
+    }
+
+    /// Partitions, in bytes, whose copies survive a restart.
+    pub fn covered(&self) -> Vec<(u64, u64)> {
+        self.witness.lock().unwrap().covered.clone()
+    }
+
+    /// Learns how to tell whether the encrypted partition that begins at `start` was used elsewhere,
+    /// from its volume, unlocked.
+    pub fn learn(&self, start: u64, volume: &dyn Disk) -> io::Result<()> {
+        // Before anything is locked: to read a volume of ours Windows may have to write to it.
+        let places = Encrypted::find(start, volume)?;
+        // A write to those places that is under way now is not noted: at worst the drive looks
+        // changed at the next start, and the cache is emptied.
+        let mut witness = self.witness.lock().unwrap();
+        *witness = witness.learn(&*self.hdd, places)?;
+        if self.working() {
+            self.save_witness(&witness)?;
+            self.ssd.flush()?;
+        }
+        Ok(())
+    }
+
     fn save_witness(&self, witness: &Witness) -> io::Result<()> {
         let mut b = Buf::new(witness::AREA);
         witness.save(&mut b);
@@ -901,10 +936,15 @@ impl Cache {
             return Ok(());
         }
         // Take the layout of the drive as it is now, for partitions created in the meantime.
-        *self.witness.lock().unwrap() = Witness::observe(&*self.hdd)?;
-        self.save_witness(&self.witness.lock().unwrap())?;
+        let mut witness = self.witness.lock().unwrap();
+        *witness = Witness::observe(&*self.hdd, witness.encrypted())?;
+        self.save_witness(&witness)?;
+        drop(witness);
         self.state().index.mark_all_dirty();
         self.maintain(Duration::ZERO)?;
+        let mut lost = Buf::new(Index::lost_len(self.state().index.slots()));
+        self.state().index.save_lost(&mut lost);
+        self.ssd.write(self.lost_at, &lost)?;
         self.ssd.flush()
     }
 

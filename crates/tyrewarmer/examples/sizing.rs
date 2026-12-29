@@ -32,8 +32,14 @@ impl Rng {
     }
 }
 
-/// Lines read in each session, as (first, count).
-fn sessions(hdd_gb: u32, variety: f64, count: usize, rng: &mut Rng) -> Vec<Vec<(u32, u32)>> {
+/// Lines read in a session, as (first, count), or by something that only passes over them: one time
+/// in 8 a whole game (installed, verified or backed up), one in 30 everything (an antivirus).
+struct Session {
+    read: Vec<(u32, u32)>,
+    passed: Option<(u32, u32)>,
+}
+
+fn sessions(hdd_gb: u32, variety: f64, count: usize, passes: bool, rng: &mut Rng) -> Vec<Session> {
     let filled = hdd_gb * 8 / 10;
     // Assetto Corsa with mods: up to 400 GB, 60% cars of ~100 MB and 40% tracks of ~500 MB.
     let ac = filled.min(400);
@@ -69,20 +75,32 @@ fn sessions(hdd_gb: u32, variety: f64, count: usize, rng: &mut Rng) -> Vec<Vec<(
                 read.extend((0..5).map(|b| (*start + (core + (*progress + b) % (*size - core).max(1)) * GB, GB)));
                 *progress += 2;
             }
-            read
+            let passed = match rng.unit() {
+                _ if !passes => None,
+                x if x < 1.0 / 30.0 => Some((0, filled * GB)),
+                x if x < 1.0 / 30.0 + 1.0 / 8.0 => Some(match games.get(rng.below(games.len() as u64 + 1) as usize) {
+                    Some((start, size, _)) => (*start, size * GB),
+                    None => (0, ac * GB),
+                }),
+                _ => None,
+            };
+            Session { read, passed }
         })
         .collect()
 }
 
 /// Share of the bytes that came from the SSD, after the first third of the sessions.
-fn hit_rate(sessions: &[Vec<(u32, u32)>], cache_gb: u32) -> f64 {
+fn hit_rate(sessions: &[Session], cache_gb: u32) -> f64 {
     let mut index = Index::new(cache_gb * GB);
     let (mut hit, mut total) = (0u64, 0u64);
     for (t, session) in sessions.iter().enumerate() {
-        for &(first, count) in session {
+        // One a day, and half a day later the rest.
+        let day = 86400 * t as u32;
+        let parts = session.read.iter().map(|r| (r, day, true)).chain(session.passed.iter().map(|r| (r, day + 43200, false)));
+        for (&(first, count), now, counts) in parts {
             for line in first..first + count {
-                let found = index.lookup(line, t as u32);
-                if t >= sessions.len() / 3 {
+                let found = index.lookup(line, now);
+                if counts && t >= sessions.len() / 3 {
                     total += 1;
                     hit += u64::from(found.is_some());
                 }
@@ -90,7 +108,7 @@ fn hit_rate(sessions: &[Vec<(u32, u32)>], cache_gb: u32) -> f64 {
                     Some(h) => index.unpin(h.slot),
                     None => {
                         let slot = index.allocate().unwrap();
-                        index.commit(slot, line, 0, t as u32);
+                        index.commit(slot, line, 0, now);
                     }
                 }
             }
@@ -104,8 +122,9 @@ fn main() {
     let count: usize = args.get(2).map_or(240, |a| a.parse().unwrap());
     let varieties: Vec<f64> = args.get(1).map_or(vec![1.2, 1.0, 0.7], |a| vec![a.parse().unwrap()]);
     let caches = [16, 32, 64, 128, 256, 512, 1024, 2048u32];
-    for variety in varieties {
-        println!("\nhabits {variety} (1.2 = few favourites, 0.7 = always something new), {count} sessions; % of data served by the SSD");
+    for (variety, passes) in varieties.into_iter().flat_map(|v| [(v, false), (v, true)]) {
+        println!("\n{}", if passes { "with whole games and the whole drive read now and then" } else { "only playing" });
+        println!("habits {variety} (1.2 = few favourites, 0.7 = always something new), {count} sessions; % of data served by the SSD");
         println!("{:>8} | {}", "HDD", caches.map(|c| format!("{c:>5}G")).join(" "));
         let rows: Vec<String> = std::thread::scope(|scope| {
             let jobs: Vec<_> = [500u32, 1000, 2000, 4000, 8000]
@@ -114,7 +133,7 @@ fn main() {
                         let seeds = 6;
                         let mut sum = [0.0; 8];
                         for seed in 1..=seeds {
-                            let s = sessions(hdd, variety, count, &mut Rng(seed * 0x9e37_79b9));
+                            let s = sessions(hdd, variety, count, passes, &mut Rng(seed * 0x9e37_79b9));
                             for (total, cache) in sum.iter_mut().zip(caches) {
                                 *total += hit_rate(&s, cache) * 100.0 / seeds as f64;
                             }

@@ -56,6 +56,8 @@ pub struct DiskStatus {
     pub cache: String,
     /// Empty if all is well.
     pub problem: String,
+    /// Letters of the volumes whose copies are lost at every restart.
+    pub forgotten: String,
     pub stats: Option<Stats>,
 }
 

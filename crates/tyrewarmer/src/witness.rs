@@ -5,6 +5,9 @@
 //! are mounted for writing: NTFS updates the restart area of its log and its volume record. The
 //! recent contents of those places are recorded *before* they are written, so also after a power
 //! failure the drive must match one of them. If it does not, the cache is emptied.
+//!
+//! On a volume encrypted by BitLocker those places can be found only while it is unlocked, but
+//! then they can be watched as they are, encrypted: the same data always looks the same there.
 
 use crate::{
     buf::{Buf, PAGE},
@@ -21,6 +24,9 @@ pub const AREA: usize = 4 * PAGE;
 const PER_PAGE: usize = (PAGE - HEADER) / ENTRY;
 const MAX: usize = PER_PAGE * AREA / PAGE;
 
+/// Places in one volume.
+const PLACES: usize = 4;
+
 struct Place {
     offset: u64,
     now: Vec<u8>,
@@ -30,8 +36,18 @@ struct Place {
 
 pub struct Witness {
     places: Vec<Place>,
-    /// Parts of the drive, in bytes, that cannot change without a trace in `places`.
+    encrypted: Vec<Encrypted>,
+    /// Partitions, in bytes, whose copies can be trusted after a restart.
     pub covered: Vec<(u64, u64)>,
+    /// Encrypted partitions whose places are not known.
+    pub locked: Vec<(u64, u64)>,
+}
+
+/// An encrypted partition that was unlocked at least once, and the places found then.
+#[derive(Clone)]
+pub struct Encrypted {
+    start: u64,
+    places: Vec<(u64, usize)>,
 }
 
 struct Partition {
@@ -75,6 +91,10 @@ fn partitions(disk: &dyn Disk) -> io::Result<(Vec<Partition>, Vec<(u64, usize)>)
     let used = entries.iter().filter(|e| !matches!(e[4], 0 | 0x05 | 0x0f));
     let parts = used.map(|e| Partition { start: le(e, 8, 4) * 512, end: (le(e, 8, 4) + le(e, 12, 4)) * 512 }).collect();
     Ok((parts, vec![(0, 512)]))
+}
+
+fn is_encrypted(disk: &dyn Disk, p: &Partition) -> bool {
+    p.start < p.end && p.end <= disk.len() && read(disk, p.start, 512).is_ok_and(|boot| &boot[3..11] == b"-FVE-FS-")
 }
 
 /// Where an NTFS volume leaves its traces: boot sector, first four MFT records (the last is the
@@ -123,41 +143,77 @@ fn ntfs_places(disk: &dyn Disk, p: &Partition) -> Option<Vec<(u64, usize)>> {
     None
 }
 
+impl Encrypted {
+    /// Finds the places of the partition that begins at `start` in its volume, unlocked.
+    pub fn find(start: u64, volume: &dyn Disk) -> io::Result<Self> {
+        let places = ntfs_places(volume, &Partition { start: 0, end: volume.len() }).ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Self { start, places: places.into_iter().map(|(at, len)| (start + at, len)).collect() })
+    }
+}
+
 impl Witness {
-    /// Looks at the drive as it is now and trusts it.
-    pub fn observe(disk: &dyn Disk) -> io::Result<Self> {
+    /// Looks at the drive as it is now and trusts it. What is known of the encrypted partitions
+    /// must be told.
+    pub fn observe(disk: &dyn Disk, encrypted: &[Encrypted]) -> io::Result<Self> {
         let (parts, mut wanted) = partitions(disk)?;
-        let mut covered = Vec::new();
+        let mut w = Self { places: vec![], encrypted: vec![], covered: vec![], locked: vec![] };
         for p in &parts {
-            if let Some(places) = ntfs_places(disk, p) {
-                if wanted.len() + places.len() <= MAX {
-                    wanted.extend(places);
-                    covered.push((p.start, p.end));
-                }
+            let (places, e) = if is_encrypted(disk, p) {
+                let Some(e) = encrypted.iter().find(|e| e.start == p.start) else {
+                    w.locked.push((p.start, p.end));
+                    continue;
+                };
+                (e.places.clone(), Some(e))
+            } else if let Some(places) = ntfs_places(disk, p) {
+                (places, None)
+            } else {
+                continue;
+            };
+            if wanted.len() + places.len() <= MAX {
+                wanted.extend(places);
+                w.encrypted.extend(e.cloned());
+                w.covered.push((p.start, p.end));
             }
         }
-        let places = wanted
-            .into_iter()
-            .map(|(offset, len)| {
-                let now = read(disk, offset, len)?.to_vec();
-                let mut history = [0; HISTORY];
-                history[0] = xxh3_64(&now);
-                Ok(Place { offset, now, history })
-            })
-            .collect::<io::Result<_>>()?;
-        Ok(Self { places, covered })
+        for (offset, len) in wanted {
+            let now = read(disk, offset, len)?.to_vec();
+            let mut history = [0; HISTORY];
+            history[0] = xxh3_64(&now);
+            w.places.push(Place { offset, now, history });
+        }
+        Ok(w)
     }
 
-    /// Whether the drive is as it was left, according to a saved record. The parts it covers can
-    /// be trusted; `None` means that nothing can.
-    pub fn verify(disk: &dyn Disk, saved: &[u8]) -> Option<Vec<(u64, u64)>> {
-        let mut covered = Vec::new();
+    /// Watches the places of an encrypted partition too, trusting them as they are now.
+    pub fn learn(&self, disk: &dyn Disk, new: Encrypted) -> io::Result<Self> {
+        let mut encrypted = self.encrypted.clone();
+        encrypted.retain(|e| e.start != new.start);
+        encrypted.push(new);
+        // What was seen in the other places is still good, and more than what is there now.
+        let mut w = Self::observe(disk, &encrypted)?;
+        for p in &mut w.places {
+            if let Some(old) = self.places.iter().find(|o| o.offset == p.offset && o.now.len() == p.now.len()) {
+                (p.now, p.history) = (old.now.clone(), old.history);
+            }
+        }
+        Ok(w)
+    }
+
+    pub fn encrypted(&self) -> &[Encrypted] {
+        &self.encrypted
+    }
+
+    /// Whether the drive is as it was left, according to a saved record: `None` means that nothing
+    /// can be trusted. Otherwise the parts, in bytes, that cannot have changed without a trace, and
+    /// what is known of the encrypted ones.
+    pub fn verify(disk: &dyn Disk, saved: &[u8]) -> Option<(Vec<(u64, u64)>, Vec<Encrypted>)> {
+        let mut known = Vec::new();
         for page in saved.as_chunks::<PAGE>().0 {
             if le(page, 0, 8) != xxh3_64(&page[8..]) {
                 return None;
             }
             for e in page[HEADER..].as_chunks::<ENTRY>().0.iter().take(le(page, 8, 4) as usize) {
-                let (offset, len) = (le(e, 0, 8), le(e, 8, 4) as usize);
+                let (offset, len, encrypted) = (le(e, 0, 8), le(e, 8, 4) as usize, le(e, 12, 4) != 0);
                 if len > 1 << 20 {
                     return None;
                 }
@@ -165,16 +221,23 @@ impl Witness {
                 if !e[16..].as_chunks::<8>().0.iter().any(|h| le(h, 0, 8) == hash) {
                     return None;
                 }
+                known.push((offset, len, encrypted));
             }
         }
         // The layout is unchanged too, being one of the places, so it can be read again.
+        let (mut covered, mut encrypted) = (Vec::new(), Vec::new());
         for p in partitions(disk).ok()?.0 {
-            let known = |offset: u64| saved.as_chunks::<PAGE>().0.iter().any(|page| page[HEADER..].as_chunks::<ENTRY>().0.iter().take(le(page, 8, 4) as usize).any(|e| le(e, 0, 8) == offset));
-            if ntfs_places(disk, &p).is_some_and(|places| places.iter().all(|(offset, _)| known(*offset))) {
+            if is_encrypted(disk, &p) {
+                let places: Vec<(u64, usize)> = known.iter().filter(|(at, _, e)| *e && (p.start..p.end).contains(at)).map(|(at, len, _)| (*at, *len)).collect();
+                if places.len() == PLACES {
+                    covered.push((p.start, p.end));
+                    encrypted.push(Encrypted { start: p.start, places });
+                }
+            } else if ntfs_places(disk, &p).is_some_and(|places| places.iter().all(|(offset, _)| known.iter().any(|k| k.0 == *offset))) {
                 covered.push((p.start, p.end));
             }
         }
-        Some(covered)
+        Some((covered, encrypted))
     }
 
     /// The record to save.
@@ -186,6 +249,8 @@ impl Witness {
             for (p, e) in places.zip(page[HEADER..].chunks_exact_mut(ENTRY)) {
                 e[..8].copy_from_slice(&p.offset.to_le_bytes());
                 e[8..12].copy_from_slice(&(p.now.len() as u32).to_le_bytes());
+                let encrypted = self.encrypted.iter().any(|e| e.places.iter().any(|(at, _)| *at == p.offset));
+                e[12..16].copy_from_slice(&u32::from(encrypted).to_le_bytes());
                 for (h, out) in p.history.iter().zip(e[16..].chunks_exact_mut(8)) {
                     out.copy_from_slice(&h.to_le_bytes());
                 }

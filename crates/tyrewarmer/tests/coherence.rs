@@ -457,6 +457,92 @@ fn a_drive_used_elsewhere_empties_the_cache() {
     assert_eq!(start, Start::New);
 }
 
+/// What BitLocker does, as far as `Witness` can tell: every sector changes in a way that depends only
+/// on where it is, and the first one says that the volume is encrypted.
+fn scramble(volume: &mut [u8]) {
+    for (n, sector) in volume.chunks_mut(512).enumerate() {
+        let mut rng = Rng(n as u64);
+        sector.chunks_mut(8).for_each(|c| c.iter_mut().zip(rng.next().to_le_bytes()).for_each(|(b, k)| *b ^= k));
+    }
+}
+
+/// A volume of the drive that is served: before it is read, Windows can write to it what it had in
+/// memory.
+struct Mounted(Arc<Cache>, Arc<Sim>);
+impl Disk for Mounted {
+    fn len(&self) -> u64 {
+        self.1.len()
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.write((HDD - MB) as u64, &[0; 512])?;
+        self.1.read(offset, buf)
+    }
+    fn write(&self, _: u64, _: &[u8]) -> io::Result<()> {
+        unreachable!()
+    }
+    fn flush(&self) -> io::Result<()> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn learning_from_a_volume_does_not_stop_its_writes() {
+    let hdd = drive(&mut Rng(12));
+    let m = Machine::boot(hdd.clone(), vec![0; 48 * MB], i64::MAX).unwrap();
+    let volume = Mounted(m.cache.clone(), Sim::new(hdd[PART..].to_vec(), &Arc::new(Power(i64::MAX.into()))));
+    let (tell, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tell.send(volume.0.learn(PART as u64, &volume)));
+    done.recv_timeout(Duration::from_secs(5)).expect("stuck").unwrap();
+    drop(m.close());
+}
+
+#[test]
+fn an_encrypted_volume_is_kept_once_it_was_unlocked() {
+    let plain = drive(&mut Rng(11));
+    let mut hdd = plain.clone();
+    scramble(&mut hdd[PART..]);
+    hdd[PART..PART + 512].fill(0);
+    hdd[PART + 3..PART + 11].copy_from_slice(b"-FVE-FS-");
+    let unlocked = Sim::new(plain[PART..].to_vec(), &Arc::new(Power(i64::MAX.into())));
+    let all = (HDD - PART) / 65536;
+    let use_it = |hdd: Vec<u8>, ssd: Vec<u8>| {
+        let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+        m.compare("encrypted");
+        m.cache.settle();
+        m
+    };
+
+    // Never unlocked: nothing tells whether it was used elsewhere.
+    let (hdd, ssd) = use_it(hdd, vec![0; 48 * MB]).close();
+    let m = use_it(hdd, ssd);
+    assert!(matches!(m.start, Start::Kept { lines: 0, .. }), "{:?}", m.start);
+    assert_eq!(m.cache.locked(), [(PART as u64, HDD as u64)]);
+    m.cache.learn(PART as u64, &*unlocked).unwrap();
+    assert_eq!(m.cache.locked(), []);
+
+    // Then it is, even at the next start, before it is unlocked again.
+    let (hdd, ssd) = m.close();
+    let (hdd, ssd) = use_it(hdd, ssd).close();
+    let m = use_it(hdd.clone(), ssd);
+    assert!(matches!(m.start, Start::Kept { lines, clean: true } if lines == all), "{:?}", m.start);
+    assert_eq!(m.cache.locked(), []);
+
+    // The log is written as always, also just before a power failure.
+    let log = PART + 2 * MB;
+    m.cache.write(log as u64, &[7; 4096]).unwrap();
+    let (hdd, ssd) = m.crash(&mut Rng(3));
+    let m = use_it(hdd.clone(), ssd);
+    assert!(matches!(m.start, Start::Kept { lines: 1.., .. }), "{:?}", m.start);
+
+    // Used elsewhere, where the log is written too.
+    let (mut hdd, ssd) = m.close();
+    hdd[log + 100] ^= 1;
+    hdd[20 * MB] ^= 1;
+    let m = use_it(hdd, ssd);
+    assert_eq!(m.start, Start::Changed);
+    drop(m.close());
+}
+
 #[test]
 fn a_power_failure_does_not_empty_the_cache() {
     let mut rng = Rng(6);

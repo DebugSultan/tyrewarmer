@@ -35,6 +35,8 @@ room on the SSD.
 - **Your data is always on the hard drive.** Every write gets there before it is
   confirmed; the SSD only holds copies. If it dies, nothing is lost.
 - **The hard drive stays a plain NTFS disk**, readable without TyreWarmer.
+- **A virus scan does not empty it.** What is used again is kept; what is read once
+  only competes for the rest.
 - **Old data is never served.** Copies have checksums, and if the drive was used
   elsewhere the cache starts again from empty.
 
