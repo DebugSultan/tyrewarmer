@@ -1215,6 +1215,9 @@ impl Disk for Cache {
         let mut fresh = Vec::new();
         {
             let mut st = self.state();
+            // Lines to copy again, and what they had around the new data. Neighbours stay together,
+            // to be read again in one go.
+            let mut runs: Vec<Vec<(u32, Option<Buf>)>> = Vec::new();
             for line in first..=last {
                 let w = st.writers.get_mut(&line).expect("registered above");
                 w.count -= 1;
@@ -1226,17 +1229,31 @@ impl Disk for Cache {
                     continue;
                 }
                 let start = u64::from(line) * self.line;
-                let (from, to) = (start.max(offset), (start + self.line_len(line) as u64).min(end));
-                let mut b = match updated.iter().position(|(l, _)| *l == line) {
-                    Some(n) => updated.swap_remove(n).1,
-                    None if from == start && to == start + self.line_len(line) as u64 => Buf::any(self.line_len(line)),
-                    None => continue,
-                };
+                let around = updated.iter().position(|(l, _)| *l == line).map(|n| updated.swap_remove(n).1);
+                if around.is_none() && (start < offset || start + self.line_len(line) as u64 > end) {
+                    continue;
+                }
+                match runs.last_mut().filter(|r| r[r.len() - 1].0 + 1 == line) {
+                    Some(run) => run.push((line, around)),
+                    None => runs.push(vec![(line, around)]),
+                }
+            }
+            for run in runs {
+                let start = u64::from(run[0].0) * self.line;
+                let mut b = Buf::any(run.iter().map(|(l, _)| self.line_len(*l)).sum());
+                for (line, around) in &run {
+                    if let Some(around) = around {
+                        b[(line - run[0].0) as usize * self.line as usize..][..around.len()].copy_from_slice(around);
+                    }
+                }
+                let (from, to) = (start.max(offset), (start + b.len() as u64).min(end));
                 b[(from - start) as usize..(to - start) as usize].copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
-                let fetch = Fetch::new(line);
+                let fetch = Fetch::new(run[0].0);
                 let bytes = b.len() as u64;
                 fetch.publish(Ok(Arc::new(b)));
-                st.fetches.insert(line, fetch.clone());
+                for (line, _) in &run {
+                    st.fetches.insert(*line, fetch.clone());
+                }
                 fresh.push((fetch, bytes));
             }
         }

@@ -482,6 +482,32 @@ fn a_long_write_seldom_waits_for_the_ssd() {
 }
 
 #[test]
+fn what_is_written_again_stays_together_on_the_ssd() {
+    let mut rng = Rng(12);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    let mut seen = vec![0; MB];
+    let mut requests = |at: usize| {
+        m.cache.settle();
+        let before = m.ssd.power.0.load(SeqCst);
+        m.cache.read(at as u64, &mut seen).unwrap();
+        before - m.ssd.power.0.load(SeqCst)
+    };
+    for piece in 24..32 {
+        // Twice: in the memory of the cache there is nothing left of it.
+        requests(piece * MB);
+        requests(piece * MB);
+        for round in 1..4 {
+            m.cache.write((piece * MB) as u64, &vec![round; MB]).unwrap();
+        }
+        let after = requests(piece * MB);
+        assert!(after <= 2, "{after} requests for 1 MB written again at {piece} MB");
+    }
+    m.compare("after writing again");
+    drop(m.close());
+}
+
+#[test]
 fn a_mark_is_removed_only_after_everything_it_protects_is_durable() {
     let mut rng = Rng(8);
     let (hdd, ssd) = warm(&mut rng);

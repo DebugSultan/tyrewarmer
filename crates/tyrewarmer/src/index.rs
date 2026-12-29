@@ -12,6 +12,7 @@
 //! passes over the drive now and then, and about the same when nothing does.
 
 use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 
 pub const NONE: u32 = u32::MAX;
 /// Entries in one page of the index on the SSD.
@@ -56,7 +57,9 @@ pub struct Index {
     by_line: FxHashMap<u32, u32>,
     /// The slots from here on are lent to something else.
     usable: u32,
-    free: Vec<u32>,
+    free: BTreeSet<u32>,
+    /// Where to look for the next free slot: what is written together stays together.
+    next: u32,
     /// Lines used once, and lines that are kept.
     lists: [List; 2],
     /// Lines that lost their slot, in groups that depend on the line, with what `losses` was.
@@ -82,7 +85,8 @@ impl Index {
             slots: vec![empty; slots as usize],
             by_line: FxHashMap::default(),
             usable: slots,
-            free: (0..slots).rev().collect(),
+            free: (0..slots).collect(),
+            next: 0,
             lists: [List { newest: NONE, oldest: NONE, len: 0 }; 2],
             lost: vec![(NONE, 0); Self::lost_len(slots) / LOST],
             losses: 0,
@@ -197,7 +201,7 @@ impl Index {
         let s = &mut self.slots[slot as usize];
         s.pins -= 1;
         if s.pins == 0 && s.line == NONE && slot < self.usable {
-            self.free.push(slot);
+            self.free.insert(slot);
         }
     }
 
@@ -214,7 +218,7 @@ impl Index {
             (s.line, s.kept, s.verified) = (NONE, false, false);
             self.dirty[slot as usize / PER_PAGE] = true;
             if self.slots[slot as usize].pins == 0 && slot < self.usable {
-                self.free.push(slot);
+                self.free.insert(slot);
             }
         }
     }
@@ -280,7 +284,9 @@ impl Index {
             self.lose(line);
             self.remove(line);
         }
-        let slot = self.free.pop()?;
+        let slot = *self.free.range(self.next..).next().or_else(|| self.free.first())?;
+        self.free.remove(&slot);
+        self.next = slot + 1;
         self.slots[slot as usize].pins = 1;
         Some(slot)
     }
@@ -356,7 +362,7 @@ impl Index {
             index.link_newest(slot);
             taken[slot as usize] = true;
         }
-        index.free = (0..slots).rev().filter(|s| !taken[*s as usize]).collect();
+        index.free = (0..slots).filter(|s| !taken[*s as usize]).collect();
         index
     }
 }
