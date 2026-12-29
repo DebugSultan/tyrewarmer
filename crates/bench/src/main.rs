@@ -19,7 +19,7 @@ const USAGE: &str = "twbench gen <dir> <cars> <tracks> <big MiB>
 twbench verify <dir> [threads] [filter]    read every file, check every block
 twbench mmap <dir> [filter]                same, through memory mapped files
 twbench random <dir> <reads> [filter]      random 4K-256K reads, checked
-twbench load <dir> <car> <track> [threads] time to read one car and one track, cold
+twbench load <dir> <car,...> <track> [threads]   time to read some cars and one track, cold
 twbench purge                              drop the Windows file cache";
 
 fn main() {
@@ -32,7 +32,10 @@ fn main() {
         Some("verify") => check(dir(), num(2, 4) as usize, arg(3), false),
         Some("mmap") => check(dir(), 2, arg(2), true),
         Some("random") => random(dir(), num(2, 1000), arg(3)),
-        Some("load") => load(dir(), num(2, 0) as u32, num(3, 0) as u32, num(4, 1) as usize),
+        Some("load") => {
+            let cars = arg(2).unwrap_or("0").split(',').map(|c| c.parse().unwrap_or_else(|_| fail(&format!("not a number: {c}"))));
+            load(dir(), &cars.collect::<Vec<u32>>(), num(3, 0) as u32, num(4, 1) as usize)
+        }
         Some("purge") => return os::purge_file_cache().unwrap_or_else(|e| fail(&e)),
         _ => fail(USAGE),
     };
@@ -56,7 +59,7 @@ fn generate(dir: &Path, cars: u32, tracks: u32, big_mb: u64) {
     }
     let (start, mut total, mut buf) = (Instant::now(), 0u64, vec![0u8; 1 << 20]);
     for e in &files {
-        let path = dir.join(&e.path);
+        let path = dir.join(e.native());
         total += e.size;
         // Even if it is there already: after a crash the length can be right and the content not.
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -126,7 +129,7 @@ fn check(dir: &Path, threads: usize, filter: Option<&str>, mapped: bool) -> u64 
     let files = read_library(dir, filter);
     let (start, tally) = (Instant::now(), Tally { bytes: 0.into(), bad: 0.into() });
     parallel(&files, threads, |e, buf| {
-        let (path, s) = (dir.join(&e.path), seed(&e.path));
+        let (path, s) = (dir.join(e.native()), seed(&e.path));
         let mut each = |off: u64, data: &[u8]| {
             tally.bytes.fetch_add(data.len() as u64, Relaxed);
             if !matches(s, off, data) {
@@ -172,7 +175,7 @@ fn random(dir: &Path, reads: u64, filter: Option<&str>) -> u64 {
         let off = library::next(&mut rng) % (e.size - len + 1);
         let mut data = vec![0u8; len as usize];
         let t = Instant::now();
-        let r = File::open(dir.join(&e.path)).and_then(|mut f| f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut data)));
+        let r = File::open(dir.join(e.native())).and_then(|mut f| f.seek(SeekFrom::Start(off)).and_then(|_| f.read_exact(&mut data)));
         worst = worst.max(t.elapsed().as_secs_f64() * 1e3);
         match r {
             Ok(()) if matches(seed(&e.path), off, &data) => {
@@ -186,11 +189,11 @@ fn random(dir: &Path, reads: u64, filter: Option<&str>) -> u64 {
     tally.report("random", files.len(), start)
 }
 
-/// Reads what the game reads to start a session: the car and the track, model files first.
-fn load(dir: &Path, car: u32, track: u32, threads: usize) -> u64 {
-    let (car, track) = (library::car(car), library::track(track));
+/// Reads what the game reads to start a session: the cars and the track, model files first.
+fn load(dir: &Path, cars: &[u32], track: u32, threads: usize) -> u64 {
+    let (cars, track) = (cars.iter().map(|c| library::car(*c)).collect::<Vec<_>>(), library::track(track));
     let mut files = read_library(dir, None);
-    files.retain(|e| (e.path.starts_with(&car) || e.path.starts_with(&track)) && !e.path.contains("\\ui\\"));
+    files.retain(|e| (cars.iter().any(|c| e.path.starts_with(c)) || e.path.starts_with(&track)) && !e.path.contains("\\ui\\"));
     files.sort_by_key(|e| (!e.path.starts_with(&track), !e.path.ends_with(".kn5"), e.path.clone()));
     if let Err(e) = os::purge_file_cache() {
         eprintln!("warning: file cache not purged, times are not cold ({e})");
@@ -198,7 +201,7 @@ fn load(dir: &Path, car: u32, track: u32, threads: usize) -> u64 {
     let (start, tally) = (Instant::now(), Tally { bytes: 0.into(), bad: 0.into() });
     parallel(&files, threads, |e, buf| {
         let s = seed(&e.path);
-        let r = read_all(&dir.join(&e.path), &mut buf[..65536], &mut |off, data| {
+        let r = read_all(&dir.join(e.native()), &mut buf[..65536], &mut |off, data| {
             tally.bytes.fetch_add(data.len() as u64, Relaxed);
             // One block per read: enough to notice bad data without timing the generator.
             if !matches(s, off, &data[..data.len().min(BLOCK as usize)]) {

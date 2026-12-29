@@ -7,6 +7,13 @@ pub struct Entry {
     pub size: u64,
 }
 
+impl Entry {
+    /// The path as this system writes it: the content depends on `path`, the same everywhere.
+    pub fn native(&self) -> String {
+        self.path.replace('\\', std::path::MAIN_SEPARATOR_STR)
+    }
+}
+
 /// splitmix64
 pub fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
