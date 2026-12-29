@@ -66,10 +66,12 @@ pub fn install() -> io::Result<()> {
         }
         stop(s)?;
     }
-    // The part of Windows that talks to us.
-    let i = manager.open_service(INITIATOR, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START).map_err(other)?;
-    if i.query_config().map_err(other)?.start_type != ServiceStartType::AutoStart {
-        start_with_windows(&i)?;
+    // The part of Windows that talks to us. It starts together with our service, if it may.
+    let i = manager.open_service(INITIATOR, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG).map_err(other)?;
+    if i.query_config().map_err(other)?.start_type == ServiceStartType::Disabled {
+        secure::folder(&service::data_folder(), secure::PRIVATE)?;
+        fs::write(was_disabled(), "")?;
+        set_start(&i, false)?;
     }
     if me != target {
         secure::folder(target.parent().unwrap(), secure::READABLE)?;
@@ -100,10 +102,16 @@ pub fn install() -> io::Result<()> {
     wait(&s, ServiceState::Running)
 }
 
-fn start_with_windows(s: &Service) -> io::Result<()> {
+/// Remembers that the initiator was disabled before us.
+fn was_disabled() -> PathBuf {
+    service::data_folder().join("initiator-was-disabled")
+}
+
+fn set_start(s: &Service, disabled: bool) -> io::Result<()> {
     use windows::{core::PCWSTR, Win32::System::Services::*};
+    let start = if disabled { SERVICE_DISABLED } else { SERVICE_DEMAND_START };
     // SAFETY: the handle is valid, and what is null is left as it is.
-    Ok(unsafe { ChangeServiceConfigW(SC_HANDLE(s.raw_handle() as _), ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), SERVICE_AUTO_START, SERVICE_ERROR(SERVICE_NO_CHANGE), PCWSTR::null(), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), PCWSTR::null())? })
+    Ok(unsafe { ChangeServiceConfigW(SC_HANDLE(s.raw_handle() as _), ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), start, SERVICE_ERROR(SERVICE_NO_CHANGE), PCWSTR::null(), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), PCWSTR::null())? })
 }
 
 /// To be called with no drive attached.
@@ -113,6 +121,9 @@ pub fn uninstall() -> io::Result<()> {
     stop(&s)?;
     s.delete().map_err(other)?;
     service::release_all_ports();
+    if was_disabled().exists() {
+        set_start(&manager.open_service(INITIATOR, ServiceAccess::CHANGE_CONFIG).map_err(other)?, true)?;
+    }
     let _ = fs::remove_dir_all(service::data_folder());
     if std::env::current_exe()? != program() {
         let _ = fs::remove_dir_all(program().parent().unwrap());
