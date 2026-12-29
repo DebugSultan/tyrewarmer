@@ -120,6 +120,21 @@ fn print(disk: &dyn Disk, table: &[Run]) -> io::Result<u64> {
 }
 
 impl Encrypted {
+    /// Its start, and its places: enough to watch it again.
+    pub fn known(&self) -> (u64, &[(u64, usize)]) {
+        (self.start, &self.places)
+    }
+
+    pub fn again(start: u64, places: Vec<(u64, usize)>) -> Option<Self> {
+        (places.len() == PLACES).then_some(Self { start, places, table: vec![] })
+    }
+
+    /// The same, with its table, if there is a seal that says where it is.
+    pub fn with_table(mut self, seals: &[Seal]) -> Self {
+        self.table = seals.iter().find(|s| s.start == self.start).map(|s| s.table.clone()).unwrap_or_default();
+        self
+    }
+
     /// Looks into the volume, unlocked, of the partition that begins at `start`.
     pub fn find(start: u64, volume: &dyn Disk) -> io::Result<Self> {
         let found = Volume::open(volume, 0, volume.len()).and_then(|v| Some((v.places()?, v.table()?)));
@@ -159,6 +174,17 @@ impl Witness {
             w.places.push(Place { offset, now, history });
         }
         Ok(w)
+    }
+
+    /// The places that are watched, and what is there.
+    pub fn contents(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.places.iter().map(|p| (p.offset, &p.now[..]))
+    }
+
+    /// Whether no volume that has a seal was changed since.
+    pub fn seals_hold(&self, disk: &dyn Disk, seals: &[Seal]) -> bool {
+        let now = self.seal(disk, disk);
+        seals.iter().all(|s| now.iter().any(|n| n.start == s.start && n.print == s.print))
     }
 
     /// Watches the places of an encrypted partition too, trusting them as they are now.

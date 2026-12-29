@@ -7,6 +7,7 @@ pub mod pipe;
 pub mod port;
 pub mod secure;
 pub mod service;
+pub mod users;
 
 use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt};
 use windows::{

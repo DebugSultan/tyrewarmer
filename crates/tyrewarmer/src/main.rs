@@ -28,12 +28,19 @@ mod cli {
     const HELP: &str = "TyreWarmer keeps the most used parts of a hard drive on an SSD.
 
   tyrewarmer drives                          drives of this computer
-  tyrewarmer attach <E:> <C:> [size]         speed up E: with an SSD that has a volume C:
+  tyrewarmer attach <E:> <C:> [size] [--force]
+                                             speed up E: with an SSD that has a volume C:
                                              size like 64G; without it, the recommended one
   tyrewarmer status                          what is attached, and how it is going
+  tyrewarmer fast <E:> on [size]             write to the SSD first, and to the drive later:
+                                             good to install games. If the SSD dies, the last
+                                             writes are lost
+  tyrewarmer fast <E:> off                   write everything to the drive first
   tyrewarmer check                           compare every copy with the hard drive (minutes)
   tyrewarmer detach <E:> [--force]           back to the drive alone; nothing is lost
   tyrewarmer uninstall [--force]             detach everything and remove TyreWarmer
+
+With --force it is done even if some program is using the drive: what it did not write yet is lost.
 
 Run it from a terminal opened as administrator.";
 
@@ -46,9 +53,18 @@ Run it from a terminal opened as administrator.";
                 drives();
                 Ok(())
             }
-            ["attach", hdd, ssd] => attach(hdd, ssd, None),
-            ["attach", hdd, ssd, size] => attach(hdd, ssd, Some(parse(size).ok_or_else(|| error(format!("{size} is not a size: write for example 64G")))?)),
-            ["detach", letter] => ask(&Request::Detach { letter: letter.into(), force }),
+            ["attach", hdd, ssd] => attach(hdd, ssd, None, force),
+            ["attach", hdd, ssd, size] => attach(hdd, ssd, Some(size_of(size)?), force),
+            ["detach", letter] => {
+                settle(Some(letter), force)?;
+                ask(&Request::Detach { letter: letter.into(), force })
+            }
+            ["fast", letter, "on"] => ask(&Request::Fast { letter: letter.into(), on: true, size: None }),
+            ["fast", letter, "on", size] => ask(&Request::Fast { letter: letter.into(), on: true, size: Some(size_of(size)?) }),
+            ["fast", letter, "off"] => {
+                ask(&Request::Fast { letter: letter.into(), on: false, size: None })?;
+                follow(letter)
+            }
             ["status"] => ask(&Request::Status),
             ["check"] => ask(&Request::Check),
             ["uninstall"] => {
@@ -59,6 +75,7 @@ Run it from a terminal opened as administrator.";
                     // Without its help: the drives must come back in any case.
                     service::give_all_back()?;
                 } else {
+                    settle(None, force)?;
                     ask(&Request::DetachAll { force })?;
                 }
                 install::uninstall()?;
@@ -72,9 +89,59 @@ Run it from a terminal opened as administrator.";
         }
     }
 
-    fn attach(hdd: &str, ssd: &str, size: Option<u64>) -> io::Result<()> {
+    fn attach(hdd: &str, ssd: &str, size: Option<u64>, force: bool) -> io::Result<()> {
         install::install()?;
-        ask(&Request::Attach { letter: hdd.into(), cache: ssd.into(), size })
+        ask(&Request::Attach { letter: hdd.into(), cache: ssd.into(), size, force })
+    }
+
+    fn size_of(text: &str) -> io::Result<u64> {
+        parse(text).ok_or_else(|| error(format!("{text} is not a size: write for example 64G")))
+    }
+
+    fn status() -> io::Result<Vec<DiskStatus>> {
+        match pipe::ask(&Request::Status, Duration::from_secs(5))? {
+            Answer::Status(s) => Ok(s),
+            _ => Err(error("the service gave a wrong answer")),
+        }
+    }
+
+    fn is(d: &DiskStatus, letter: &str) -> bool {
+        d.letters.split(' ').any(|l| l.trim_end_matches(':').eq_ignore_ascii_case(letter.trim_end_matches(['\\', ':'])))
+    }
+
+    /// Before a drive is detached what waits is transferred, while it can still be used.
+    fn settle(letter: Option<&str>, force: bool) -> io::Result<()> {
+        if !install::running() {
+            return Ok(());
+        }
+        for d in status()?.iter().filter(|d| d.waiting.is_some_and(|w| w.bytes > 0) && letter.is_none_or(|l| is(d, l))) {
+            let first = d.letters.split(' ').next().unwrap_or_default();
+            let done = ask(&Request::Fast { letter: first.into(), on: false, size: None }).and_then(|()| follow(first));
+            if !force {
+                done?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows how the transfer goes, until its end. It goes on also if this is interrupted.
+    fn follow(letter: &str) -> io::Result<()> {
+        let mut told = String::new();
+        loop {
+            let Some(w) = status()?.iter().find(|d| is(d, letter)).and_then(|d| d.waiting) else {
+                println!("{letter} everything is on the hard drive");
+                return Ok(());
+            };
+            if w.stuck {
+                return Err(error(format!("{letter} the hard drive refuses the writes that were waiting. It will be tried again, but the drive may be failing: copy what you need elsewhere")));
+            }
+            let now = human(w.bytes);
+            if now != told {
+                println!("{letter} {now} to go");
+                told = now;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 
     fn ask(r: &Request) -> io::Result<()> {
@@ -107,6 +174,14 @@ Run it from a terminal opened as administrator.";
         println!("  cache    {} of {} in {}", human(s.used), human(s.capacity), d.cache);
         println!("  read     {} from the SSD, {} from the hard drive ({}% from the SSD)", human(s.ssd_read), human(s.hdd_read), (s.ssd_read * 100).checked_div(read).unwrap_or(0));
         println!("  written  {}", human(s.written));
+        if let Some(w) = d.waiting {
+            let how = match (w.stuck, w.leaving) {
+                (true, _) => ", but the hard drive refuses them",
+                (_, true) => "; fast writes are being turned off",
+                _ => "",
+            };
+            println!("  waiting  {} of {} at most, written to the SSD and not yet to the hard drive{how}", human(w.bytes), human(w.room));
+        }
         println!("  copied   {} to the SSD, {} skipped", human(s.stored), human(s.skipped));
         if !d.forgotten.is_empty() {
             println!("  note     {} starts from empty at every restart: it is not NTFS, it is a logical partition, or it is encrypted and was never unlocked here", d.forgotten);

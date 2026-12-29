@@ -18,6 +18,34 @@ pub trait Disk: Send + Sync {
     }
     /// Makes every completed write durable.
     fn flush(&self) -> io::Result<()>;
+    /// Whether many writes at once are welcome, because it puts them in order by itself.
+    fn sorts(&self) -> bool {
+        false
+    }
+}
+
+/// A piece of a disk.
+pub struct Part {
+    pub disk: std::sync::Arc<dyn Disk>,
+    pub from: u64,
+    pub len: u64,
+}
+
+impl Disk for Part {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        assert!(offset + buf.len() as u64 <= self.len);
+        self.disk.read(self.from + offset, buf)
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        assert!(offset + data.len() as u64 <= self.len);
+        self.disk.write(self.from + offset, data)
+    }
+    fn flush(&self) -> io::Result<()> {
+        self.disk.flush()
+    }
 }
 
 /// Disk in memory, to test and to measure the overhead of everything else.

@@ -1,6 +1,6 @@
 //! What to serve, and the messages between the command line and the service.
 
-use crate::cache::Stats;
+use crate::{behind::Waiting, cache::Stats};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 
@@ -31,6 +31,12 @@ pub struct Entry {
     /// File on the SSD that holds the copies.
     pub cache: String,
     pub port: u16,
+    /// Bytes of that file where writes wait before they go to the hard drive, if they do.
+    #[serde(default)]
+    pub fast: Option<u64>,
+    /// That is being turned off.
+    #[serde(default)]
+    pub leaving: bool,
 }
 
 impl Entry {
@@ -45,11 +51,13 @@ impl Entry {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// Letter of a volume of the hard drive, volume for the copies, and their size if not the
-    /// recommended one.
-    Attach { letter: String, cache: String, size: Option<u64> },
+    /// recommended one. With `force`, even if programs are using the drive.
+    Attach { letter: String, cache: String, size: Option<u64>, force: bool },
     /// With `force`, even if programs are using the drive.
     Detach { letter: String, force: bool },
     DetachAll { force: bool },
+    /// Whether writes go to the SSD first, and how much of it they can take if not the recommended.
+    Fast { letter: String, on: bool, size: Option<u64> },
     /// Compares all the copies with the hard drives.
     Check,
     Status,
@@ -72,6 +80,8 @@ pub struct DiskStatus {
     /// Letters of the volumes whose copies are lost at every restart.
     pub forgotten: String,
     pub stats: Option<Stats>,
+    /// If writes go to the SSD first.
+    pub waiting: Option<Waiting>,
 }
 
 pub fn load(path: &Path) -> io::Result<Config> {

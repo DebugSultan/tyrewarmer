@@ -17,6 +17,7 @@ SSD:
     tyrewarmer drives            list the drives and the best cache size for each
     tyrewarmer attach E: C:      start caching, now and at every boot
     tyrewarmer status            how much comes from the SSD
+    tyrewarmer fast E: on        write to the SSD first: for installing games
     tyrewarmer check             compare every copy with the hard drive
     tyrewarmer detach E:         stop, and leave the hard drive as it was
     tyrewarmer uninstall         detach everything and remove TyreWarmer
@@ -34,6 +35,10 @@ room on the SSD.
 
 - **Your data is always on the hard drive.** Every write gets there before it is
   confirmed; the SSD only holds copies. If it dies, nothing is lost.
+- **Unless you ask for speed.** `tyrewarmer fast E: on` confirms writes when they are on
+  the SSD, and moves them to the hard drive in the background. A power cut loses nothing
+  that was flushed. If the SSD dies, the last writes are lost, and the drive is as it was
+  shortly before. `fast E: off` when you copy what you cannot get again.
 - **The hard drive stays a plain NTFS disk**, readable without TyreWarmer.
 - **A virus scan does not empty it.** What is used again is kept; what is read once
   only competes for the rest.

@@ -1,6 +1,6 @@
 //! Physical drives and the volumes on them.
 
-use super::{error, initiator, text, wide};
+use super::{error, initiator, text, users, wide};
 use crate::{
     buf::Buf,
     config::Entry,
@@ -238,7 +238,7 @@ impl Drive {
             });
             if !locked {
                 if !force {
-                    return Err(error(format!("{name} is in use: close the programs that have files open there")));
+                    return Err(error(format!("{name} is in use{}", v.users())));
                 }
                 f.sync_all()?;
             }
@@ -287,6 +287,18 @@ impl Volume {
         let (name, mut target) = (wide(self.name.trim_start_matches(r"\\?\")), [0u16; 512]);
         // SAFETY: `name` is terminated.
         (unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) } > 0).then(|| text(&target))
+    }
+
+    /// The programs using it, and what can be done about them.
+    fn users(&self) -> String {
+        let all = self.device().map(|d| users::of(&d)).unwrap_or_default();
+        // Many parts of Windows, that let go by themselves.
+        let known: Vec<_> = all.iter().filter(|(program, _)| !program.eq_ignore_ascii_case("svchost.exe")).collect();
+        if known.is_empty() {
+            return " by a part of Windows, or by the antivirus: try again in a few minutes. If no program is writing there, --force does it anyway".into();
+        }
+        let list: Vec<String> = known.iter().take(8).map(|(program, file)| format!("\n  {program}  {}{file}", self.letter)).collect();
+        format!(". Close these programs and try again:{}", list.concat())
     }
 
     /// Fails to read as long as the volume is locked.

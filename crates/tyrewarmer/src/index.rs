@@ -54,6 +54,8 @@ pub struct Hit {
 pub struct Index {
     slots: Vec<Slot>,
     by_line: FxHashMap<u32, u32>,
+    /// The slots from here on are lent to something else.
+    usable: u32,
     free: Vec<u32>,
     /// Lines used once, and lines that are kept.
     lists: [List; 2],
@@ -79,6 +81,7 @@ impl Index {
         Self {
             slots: vec![empty; slots as usize],
             by_line: FxHashMap::default(),
+            usable: slots,
             free: (0..slots).rev().collect(),
             lists: [List { newest: NONE, oldest: NONE, len: 0 }; 2],
             lost: vec![(NONE, 0); Self::lost_len(slots) / LOST],
@@ -93,6 +96,30 @@ impl Index {
 
     pub fn slots(&self) -> u32 {
         self.slots.len() as u32
+    }
+
+    pub fn usable(&self) -> u32 {
+        self.usable
+    }
+
+    /// Lends the slots from `usable` on, forgetting what they have, or takes them back.
+    pub fn lend(&mut self, usable: u32) {
+        let (before, usable) = (self.usable, usable.min(self.slots()));
+        self.usable = usable;
+        for slot in self.usable..self.slots() {
+            match self.slots[slot as usize].line {
+                NONE => {}
+                line => self.remove(line),
+            }
+        }
+        self.free.retain(|s| *s < self.usable);
+        let back = (before..self.usable).filter(|s| self.slots[*s as usize].line == NONE && self.slots[*s as usize].pins == 0);
+        self.free.extend(back);
+    }
+
+    /// Whether someone is still using a slot that was lent.
+    pub fn lent_in_use(&self) -> bool {
+        self.slots[self.usable as usize..].iter().any(|s| s.pins > 0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -169,7 +196,7 @@ impl Index {
     pub fn unpin(&mut self, slot: u32) {
         let s = &mut self.slots[slot as usize];
         s.pins -= 1;
-        if s.pins == 0 && s.line == NONE {
+        if s.pins == 0 && s.line == NONE && slot < self.usable {
             self.free.push(slot);
         }
     }
@@ -186,7 +213,7 @@ impl Index {
             let s = &mut self.slots[slot as usize];
             (s.line, s.kept, s.verified) = (NONE, false, false);
             self.dirty[slot as usize / PER_PAGE] = true;
-            if self.slots[slot as usize].pins == 0 {
+            if self.slots[slot as usize].pins == 0 && slot < self.usable {
                 self.free.push(slot);
             }
         }
@@ -209,7 +236,7 @@ impl Index {
     /// Whether a line lost its slot so recently that it would still have it, if the lines used once
     /// had the whole SSD. Otherwise new habits could not take the place of the old ones.
     fn was_lost(&self, line: u32) -> bool {
-        let reach = self.slots.len() - self.slots.len() / ONCE;
+        let reach = self.usable as usize - self.usable as usize / ONCE;
         self.lost[self.places(line)].iter().any(|(l, when)| *l == line && self.losses.wrapping_sub(*when) as usize <= reach)
     }
 
@@ -247,7 +274,7 @@ impl Index {
     /// unless they are few already.
     pub fn allocate(&mut self) -> Option<u32> {
         if self.free.is_empty() {
-            let first = usize::from(self.lists[0].len <= (self.slots.len() / ONCE) as u32);
+            let first = usize::from(self.lists[0].len <= self.usable / ONCE as u32);
             let slot = self.oldest(first).or_else(|| self.oldest(1 - first))?;
             let line = self.slots[slot as usize].line;
             self.lose(line);

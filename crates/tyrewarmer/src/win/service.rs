@@ -5,9 +5,10 @@ use super::{
     error, initiator, install, pipe, port, secure,
 };
 use crate::{
-    cache::{Cache, Memory, Start},
+    behind::{Behind, Found},
+    cache::{last_part, Cache, Memory, Start},
     config::{self, Answer, Config, DiskStatus, Entry, Request},
-    disk::Disk,
+    disk::{Disk, Part},
     iscsi::Target,
     scsi::Unit,
     sizing::{self, human},
@@ -31,6 +32,13 @@ const FIRST_PORT: u16 = 32600;
 const LOGIN_ENDS: Duration = Duration::from_secs(120);
 /// How long to wait for the SSD after the service starts.
 const EARLY: Duration = Duration::from_secs(20);
+/// The same if writes may be waiting there: without it the drive is older than it should be.
+const EARLY_FAST: Duration = Duration::from_secs(60);
+/// How long what waits can go on being transferred while the computer shuts down.
+const LAST_WRITES: Duration = Duration::from_secs(15);
+/// Room for the writes that wait: a quarter of the cache, within these limits.
+const MIN_FAST: u64 = 256 << 20;
+const MOST_FAST: u64 = 32 << 30;
 /// How long after a drive is served its letters are still put right.
 const LETTERS: Duration = Duration::from_secs(10);
 /// Times that serving a drive is tried, until it is connected again or the service restarts.
@@ -66,6 +74,7 @@ pub fn log(what: impl AsRef<str>) {
 struct Served {
     entry: Entry,
     hdd: Arc<Raw>,
+    behind: Arc<Behind>,
     cache: Arc<Cache>,
     target: Arc<Target>,
     addr: SocketAddr,
@@ -101,16 +110,53 @@ fn give_back(e: &Entry, d: &Drive, persist: bool) -> io::Result<()> {
     Drive::set_offline(d.number, false, persist)
 }
 
+fn note(e: &Entry) -> FailureNote {
+    FailureNote { path: data_folder().join(format!("{}.failed", e.id)), told: AtomicBool::new(false) }
+}
+
+/// Where writes wait: the last part of the file with the copies, and where it begins.
+fn waiting_room(ssd: &Arc<dyn Disk>, hdd: &dyn Disk, size: u64) -> io::Result<(u64, Arc<dyn Disk>)> {
+    let from = last_part(ssd.len(), hdd.len(), size)?;
+    Ok((from, Arc::new(Part { disk: ssd.clone(), from, len: ssd.len() - from })))
+}
+
+/// Transfers what waits for a drive that is not being served, before anyone else uses it.
+fn settle(e: &Entry, d: &Drive) -> io::Result<()> {
+    // If it is online it was used already: what waits is not good any more.
+    let Some(size) = e.fast.filter(|_| d.offline) else { return Ok(()) };
+    let failed = |e: io::Error| error(format!("the last writes are only on the SSD, and cannot be transferred: {e}"));
+    let transfer = || {
+        let (ssd, hdd): (Arc<dyn Disk>, _) = (Arc::new(Raw::file(Path::new(&e.cache))?), Arc::new(Raw::drive(d)?));
+        let (_, room) = waiting_room(&ssd, &*hdd, size)?;
+        let (behind, found) = Behind::resume(hdd, room, &e.id, Arc::new(note(e)))?;
+        tell(e, &found);
+        let done = behind.stop();
+        behind.close().and(done)
+    };
+    transfer().map_err(failed)
+}
+
+fn tell(e: &Entry, found: &Found) {
+    match found {
+        Found::Nothing => {}
+        Found::Waiting(n) => log(format!("{}: {} were waiting on the SSD, and will be transferred", e.model, human(*n))),
+        Found::Dropped(n) => log(format!("{}: {} that were waiting on the SSD were dropped, because it had failed or the drive was used without TyreWarmer: the last writes are lost", e.model, human(*n))),
+    }
+}
+
 impl Served {
     /// Takes the drive from Windows and serves it. `taken` counts how many times that was tried.
     /// If it is `early`, what is missing may still come.
-    fn start(entry: &Entry, taken: &mut u32, early: bool) -> io::Result<Self> {
+    fn start(entry: &Entry, taken: &mut u32, early: bool, force: bool) -> io::Result<Self> {
         let Some(d) = Drive::find(entry) else {
             *taken = 0;
             return Err(error("the hard drive is not connected"));
         };
         let slow = |e: io::Error| {
             // Better a slow drive than none.
+            if let Err(lost) = settle(entry, &d) {
+                log(format!("{}: {lost}", entry.model));
+            }
             if let Err(back) = give_back(entry, &d, false) {
                 return error(format!("{e}\n  {back}"));
             }
@@ -131,7 +177,7 @@ impl Served {
                 return Err(error("Windows has both the drive and the one that was served: restart the computer"));
             }
             // Kept across restarts, so that at the next one Windows does not touch it before us.
-            Drive::release(d.number, false, true)?;
+            Drive::release(d.number, force, true)?;
         }
         *taken += 1;
         Self::serve(entry, &d, ssd, listener).map_err(slow)
@@ -140,7 +186,15 @@ impl Served {
     fn serve(entry: &Entry, d: &Drive, ssd: Raw, listener: TcpListener) -> io::Result<Self> {
         let begin = Instant::now();
         let hdd = Arc::new(Raw::drive(d)?);
-        let (cache, start) = Cache::open(hdd.clone(), Arc::new(ssd), &entry.id, Box::new(FailureNote { path: data_folder().join(format!("{}.failed", entry.id)), told: AtomicBool::new(false) }))?;
+        let ssd: Arc<dyn Disk> = Arc::new(ssd);
+        let room = entry.fast.map(|size| waiting_room(&ssd, &*hdd, size)).transpose()?;
+        let (behind, found) = match &room {
+            Some((_, room)) => Behind::resume(hdd.clone(), room.clone(), &entry.id, Arc::new(note(entry)))?,
+            None => (Behind::new(hdd.clone(), Arc::new(note(entry))), Found::Nothing),
+        };
+        tell(entry, &found);
+        let (cache, start) = Cache::open(behind.clone(), ssd, &entry.id, Box::new(note(entry))).inspect_err(|_| drop(behind.close()))?;
+        cache.lend(room.map(|r| r.0));
         log(match start {
             Start::New => format!("{}: new cache", entry.model),
             Start::Kept { lines, clean } => format!("{}: {lines} copies kept{}", entry.model, if clean { "" } else { ", after an interruption" }),
@@ -172,10 +226,11 @@ impl Served {
                 let _ = server.join();
                 let _ = cache.close();
                 helpers.into_iter().for_each(|h| drop(h.join()));
+                let _ = behind.close();
                 return Err(e);
             }
         };
-        let served = Self { entry: entry.clone(), hdd, cache, target, addr, session, number: AtomicU32::new(number), adapter: Drive::adapter(number).ok(), server, helpers, since: Instant::now() };
+        let served = Self { entry: entry.clone(), hdd, behind, cache, target, addr, session, number: AtomicU32::new(number), adapter: Drive::adapter(number).ok(), server, helpers, since: Instant::now() };
         if Drive::get(number).is_ok_and(|d| d.offline) {
             if let Err(e) = Drive::set_offline(number, false, false) {
                 served.stop(true, PATIENT)?;
@@ -280,6 +335,11 @@ impl Served {
         let _ = self.server.join();
         let closed = self.cache.close();
         self.helpers.into_iter().for_each(|h| drop(h.join()));
+        let left = if hdd_present { self.behind.hurry(LAST_WRITES) } else { 0 };
+        let closed = closed.and(self.behind.close());
+        if left > 0 {
+            log(format!("{}: {} wait on the SSD for the next start", self.entry.model, human(left)));
+        }
         if hdd_present { closed } else { Ok(()) }
     }
 }
@@ -297,7 +357,7 @@ impl Memory for FailureNote {
     fn set_failed(&self, failed: bool) -> io::Result<()> {
         if failed {
             if !self.told.swap(true, SeqCst) {
-                log(format!("the SSD failed, the hard drive goes on alone ({})", self.path.display()));
+                log(format!("the copies on the SSD cannot be trusted any more, and will not be used ({})", self.path.display()));
             }
             fs::File::create(&self.path)?.sync_all()
         } else {
@@ -336,7 +396,12 @@ pub fn give_all_back() -> io::Result<()> {
     let _ = install::start_initiator();
     for e in config.disks {
         match Drive::find(&e) {
-            Some(d) => give_back(&e, &d, true)?,
+            Some(d) => {
+                if alone(&e) {
+                    let _ = settle(&e, &d).inspect_err(|e| println!("{e}"));
+                }
+                give_back(&e, &d, true)?;
+            }
             None => println!("{} is not connected: when it is, bring it online in Disk Management", e.model),
         }
         println!("{} works on its own again. This file can be deleted: {}", e.letters(), e.cache);
@@ -454,6 +519,22 @@ impl Service {
         self.since.elapsed() < EARLY
     }
 
+    /// Turns fast writes off if the user asked for it, or if the SSD failed. Returns whether that
+    /// ended now.
+    fn leave_fast(s: &mut Slot) -> bool {
+        let Some(served) = s.served.as_ref().filter(|_| s.entry.fast.is_some()) else { return false };
+        if s.entry.leaving || served.cache.stats().broken {
+            served.behind.leave_now();
+        }
+        if !s.entry.leaving || served.behind.waiting().is_some() {
+            return false;
+        }
+        served.cache.lend(None);
+        (s.entry.fast, s.entry.leaving) = (None, false);
+        log(format!("{}: writes go straight to the hard drive again", s.entry.model));
+        true
+    }
+
     /// Serves until [`Service::stop`], then gives everything back in order.
     pub fn run(self: &Arc<Self>) {
         let me = self.clone();
@@ -493,9 +574,10 @@ impl Service {
         self.renew_ports(&mut slots);
         let (mut changed, mut news) = (false, false);
         for s in slots.iter_mut() {
-            if s.served.as_ref().is_some_and(|x| !x.hdd.present()) {
+            let lost = s.served.as_ref().is_some_and(|x| x.behind.is_lost());
+            if lost || s.served.as_ref().is_some_and(|x| !x.hdd.present()) {
                 let served = s.served.take().unwrap();
-                log(format!("{}: disconnected", s.entry.model));
+                log(format!("{}: {}", s.entry.model, if lost { "taken away, because the SSD cannot read the last writes any more" } else { "disconnected" }));
                 let _ = served.stop(false, Duration::ZERO);
                 news = true;
             }
@@ -503,10 +585,12 @@ impl Service {
                 served.learn();
                 changed |= served.keep_letters(&mut s.entry);
             }
+            changed |= Self::leave_fast(s);
             // Every attempt takes the drive away for a moment: not forever, if it never works.
             let enough = s.taken >= ATTEMPTS && Drive::find(&s.entry).is_some_and(|d| !d.offline);
             if s.served.is_none() && !enough {
-                match Served::start(&s.entry, &mut s.taken, self.early()) {
+                let early = self.early() || s.entry.fast.is_some() && self.since.elapsed() < EARLY_FAST;
+                match Served::start(&s.entry, &mut s.taken, early, false) {
                     Ok(served) => {
                         served.wait_volumes(&s.entry);
                         served.keep_letters(&mut s.entry);
@@ -547,10 +631,11 @@ impl Service {
                 }
                 return Answer::Status(self.seen.lock().unwrap().clone());
             }
-            Request::Attach { letter, cache, size } => self.attach(&letter, &cache, size),
+            Request::Attach { letter, cache, size, force } => self.attach(&letter, &cache, size, force),
             Request::Detach { letter, force } => self.detach(Some(&letter), force),
             Request::DetachAll { force } => self.detach(None, force),
             Request::Check => self.check_copies(),
+            Request::Fast { letter, on, size } => self.fast(&letter, on, size),
         };
         match done {
             Ok(m) => Answer::Done(m),
@@ -558,7 +643,7 @@ impl Service {
         }
     }
 
-    fn attach(&self, letter: &str, cache: &str, size: Option<u64>) -> io::Result<String> {
+    fn attach(&self, letter: &str, cache: &str, size: Option<u64>, force: bool) -> io::Result<String> {
         let mut slots = self.slots.lock().unwrap();
         let number = one_drive(&Volume::with_letter(letter)?)?;
         let d = Drive::get(number)?;
@@ -590,14 +675,14 @@ impl Service {
         let (path, size) = place_cache(number, d.size, cache, size)?.for_drive(&d.id);
         secure::create_cache_file(&path, size)?;
         let port = port::reserve(FIRST_PORT).inspect_err(|_| drop(fs::remove_file(&path)))?;
-        let entry = Entry { id: d.id, size: d.size, model: d.model, number, volumes: drive::lettered(number).unwrap_or_default(), away: false, cache: path.display().to_string(), port };
+        let entry = Entry { id: d.id, size: d.size, model: d.model, number, volumes: drive::lettered(number).unwrap_or_default(), away: false, cache: path.display().to_string(), port, fast: None, leaving: false };
         let undo = |e: io::Error| {
             let _ = fs::remove_file(&path);
             e
         };
         // Written before touching the drive: if the power goes now, the next start takes over.
         slots.push(Slot { entry: entry.clone(), served: None, taken: 0, problem: String::new() });
-        let started = self.save(&slots).and_then(|()| Served::start(&entry, &mut 0, false));
+        let started = self.save(&slots).and_then(|()| Served::start(&entry, &mut 0, false, force));
         match started {
             Ok(served) => slots.last_mut().unwrap().served = Some(served),
             Err(e) => {
@@ -631,18 +716,87 @@ impl Service {
         Ok(if out.is_empty() { "nothing is being served".into() } else { out.join("\n") })
     }
 
+    fn fast(&self, letter: &str, on: bool, size: Option<u64>) -> io::Result<String> {
+        let mut slots = self.slots.lock().unwrap();
+        let i = slots.iter().position(|s| s.has(letter)).ok_or_else(|| error(format!("{letter} does not use TyreWarmer")))?;
+        let s = &mut slots[i];
+        let Some(served) = &s.served else { return Err(error(format!("{letter} is not working now: {}", s.problem))) };
+        if !on {
+            if s.entry.fast.is_none() {
+                return Ok(format!("{letter} writes go straight to the hard drive already"));
+            }
+            s.entry.leaving = true;
+            Self::leave_fast(s);
+            self.save(&slots)?;
+            return Ok(format!("{letter} what is waiting goes to the hard drive now, and what is written from then on goes straight there"));
+        }
+        if s.entry.fast.is_some() {
+            if !served.behind.stay() {
+                return Err(error(format!("{letter} fast writes are being turned off: try again in a moment")));
+            }
+            s.entry.leaving = false;
+            self.save(&slots)?;
+            return Ok(format!("{letter} fast writes are on. To change how much of the SSD they use, turn them off first"));
+        }
+        if served.cache.stats().broken {
+            return Err(error("the SSD failed: nothing should be written there"));
+        }
+        let forgotten: Vec<String> = served.volumes().into_iter().filter(|(_, kept)| !kept).map(|(v, _)| v.letter).collect();
+        if !forgotten.is_empty() {
+            // Nothing would tell that it was used by others, and what waits would be written over
+            // their changes.
+            return Err(error(format!("fast writes need NTFS volumes, unlocked if they are encrypted: {} is not", forgotten.join(" "))));
+        }
+        let capacity = served.cache.stats().capacity;
+        let size = size.unwrap_or((capacity / 4).clamp(MIN_FAST, MOST_FAST));
+        if size < MIN_FAST || size > capacity / 2 {
+            return Err(error(format!("fast writes can use from {} to {}, half of the cache", human(MIN_FAST), human(capacity / 2))));
+        }
+        let (cache, behind, hdd) = (served.cache.clone(), served.behind.clone(), served.hdd.clone());
+        let (from, room) = waiting_room(&cache.ssd(), &*hdd, size)?;
+        cache.lend(Some(from));
+        // Written before the first write waits there: if the power goes now, the next start looks.
+        let id = s.entry.id.clone();
+        let started = Behind::clear(&*hdd, room.clone(), &id).and_then(|()| {
+            slots[i].entry.fast = Some(size);
+            self.save(&slots)?;
+            behind.start(room, &id, &cache.encrypted())
+        });
+        if let Err(e) = started {
+            slots[i].entry.fast = None;
+            cache.lend(None);
+            let _ = self.save(&slots);
+            return Err(e);
+        }
+        self.look(&slots);
+        log(format!("{}: writes go to the SSD first, up to {}", slots[i].entry.model, human(size)));
+        Ok(format!("{letter} writes go to the SSD first now, up to {}, and to the hard drive as soon as it has time.\nUntil then they are only on the SSD: if it dies, the last ones are lost. Before you copy something that you cannot get again: tyrewarmer fast {letter} off", human(size)))
+    }
+
     fn detach(&self, letter: Option<&str>, force: bool) -> io::Result<String> {
         let mut slots = self.slots.lock().unwrap();
         // To end the sessions. If it does not start, the drives are taken away in another manner.
         let _ = install::start_initiator();
         let mut done = Vec::new();
-        while let Some(i) = slots.iter().position(|s| letter.is_none_or(|l| s.letters().split(' ').any(|x| x.eq_ignore_ascii_case(l.trim_end_matches('\\'))))) {
+        while let Some(i) = slots.iter().position(|s| letter.is_none_or(|l| s.has(l))) {
             let s = &mut slots[i];
             let letters = s.letters();
             if !force && Drive::find(&s.entry).is_none() {
                 return Err(error(format!("the hard drive {letters} is not connected, and would stay offline. Connect it first or, if it is lost, add --force")));
             }
             if let Some(served) = s.served.take() {
+                // While the drive can still be used: it may take minutes.
+                match served.behind.stop() {
+                    Ok(()) => {
+                        served.cache.lend(None);
+                        (s.entry.fast, s.entry.leaving) = (None, false);
+                    }
+                    Err(e) if !force => {
+                        s.served = Some(served);
+                        return Err(error(format!("{letters} {e}. With --force they are lost, and the drive goes back to how it was before them")));
+                    }
+                    Err(e) => log(format!("{}: {e}", s.entry.model)),
+                }
                 if let Err(e) = served.unmount(force) {
                     s.served = Some(served);
                     return Err(e);
@@ -650,6 +804,13 @@ impl Service {
                 served.stop(true, PATIENT)?;
             }
             if let Some(d) = Drive::find(&s.entry) {
+                if alone(&s.entry) {
+                    match settle(&s.entry, &d) {
+                        Err(e) if !force => return Err(error(format!("{letters} {e}. With --force they are lost, and the drive goes back to how it was before them"))),
+                        Err(e) => log(format!("{}: {e}", s.entry.model)),
+                        Ok(()) => {}
+                    }
+                }
                 give_back(&s.entry, &d, true)?;
             }
             self.leftover.lock().unwrap().push((target_name(&s.entry), s.entry.port));
@@ -674,13 +835,16 @@ impl Service {
 }
 
 impl Slot {
+    fn has(&self, letter: &str) -> bool {
+        self.letters().split(' ').any(|x| x.trim_end_matches(':').eq_ignore_ascii_case(letter.trim_end_matches(['\\', ':'])))
+    }
     fn letters(&self) -> String {
         let now = self.served.as_ref().and_then(|s| s.number().ok()).map(drive::letters).unwrap_or_default();
         if now.is_empty() { self.entry.letters() } else { now }
     }
     fn status(&self) -> DiskStatus {
         let forgotten: Vec<String> = self.served.iter().flat_map(|s| s.volumes()).filter(|(_, kept)| !kept).map(|(v, _)| v.letter).collect();
-        DiskStatus { model: self.entry.model.clone(), letters: self.letters(), cache: self.entry.cache.clone(), problem: self.problem.clone(), forgotten: forgotten.join(" "), stats: self.served.as_ref().map(|s| s.cache.stats()) }
+        DiskStatus { model: self.entry.model.clone(), letters: self.letters(), cache: self.entry.cache.clone(), problem: self.problem.clone(), forgotten: forgotten.join(" "), stats: self.served.as_ref().map(|s| s.cache.stats()), waiting: self.served.as_ref().and_then(|s| s.behind.waiting()) }
     }
 }
 

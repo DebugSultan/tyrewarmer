@@ -3,6 +3,7 @@
 //! The new disk is served over iSCSI on the loopback interface to the initiator that is part of
 //! Windows, so that no kernel driver has to be written, signed or trusted.
 
+pub mod behind;
 pub mod buf;
 pub mod cache;
 pub mod config;

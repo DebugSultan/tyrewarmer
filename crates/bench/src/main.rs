@@ -21,6 +21,7 @@ twbench mmap <dir> [filter]                same, through memory mapped files
 twbench random <dir> <reads> [filter]      random 4K-256K reads, checked
 twbench load <dir> <car,...> <track> [threads]   time to read some cars and one track, cold
 twbench game <dir> <part> <parts> <MiB> [threads]   time to read one part of an installed game, cold
+twbench same <dir> <dir> [threads]         compare two folders byte by byte, cold
 twbench purge                              drop the Windows file cache";
 
 fn main() {
@@ -38,6 +39,7 @@ fn main() {
             load(dir(), &cars.collect::<Vec<u32>>(), num(3, 0) as u32, num(4, 1) as usize)
         }
         Some("game") => game(dir(), num(2, 0) as usize, num(3, 1) as usize, num(4, 1024) << 20, num(5, 1) as usize),
+        Some("same") => same(dir(), Path::new(arg(2).unwrap_or_else(|| fail(USAGE))), num(3, 4) as usize),
         Some("purge") => return os::purge_file_cache().unwrap_or_else(|e| fail(&e)),
         _ => fail(USAGE),
     };
@@ -215,6 +217,45 @@ fn load(dir: &Path, cars: &[u32], track: u32, threads: usize) -> u64 {
         }
     });
     tally.report("load", files.len(), start)
+}
+
+/// Whether two folders have the same files, with the same content.
+fn same(one: &Path, other: &Path, threads: usize) -> u64 {
+    let list = |dir: &Path| {
+        let mut files = Vec::new();
+        walk(dir, &mut files).unwrap_or_else(|e| fail(&format!("{}: {e}", dir.display())));
+        files.into_iter().map(|(path, len)| (path.strip_prefix(dir).unwrap().to_path_buf(), len)).collect::<Vec<_>>()
+    };
+    let files = list(one);
+    let tally = Tally { bytes: 0.into(), bad: 0.into() };
+    if files != list(other) {
+        tally.problem(format_args!("the files are not the same, or not as long"));
+        return tally.report("same", files.len(), Instant::now());
+    }
+    if let Err(e) = os::purge_file_cache() {
+        eprintln!("warning: file cache not purged, it could have hidden a difference ({e})");
+    }
+    let start = Instant::now();
+    parallel(&files, threads, |(name, len), buf| {
+        let compared = File::open(one.join(name)).and_then(|mut a| {
+            let (mut b, mut left, (x, y)) = (File::open(other.join(name))?, *len, buf.split_at_mut(512 << 10));
+            while left > 0 {
+                let n = left.min(x.len() as u64) as usize;
+                a.read_exact(&mut x[..n])?;
+                b.read_exact(&mut y[..n])?;
+                if x[..n] != y[..n] {
+                    return Err(std::io::Error::other(format!("different in the {n} bytes at {}", len - left)));
+                }
+                tally.bytes.fetch_add(n as u64, Relaxed);
+                left -= n as u64;
+            }
+            Ok(())
+        });
+        if let Err(e) = compared {
+            tally.problem(format_args!("{}: {e}", name.display()));
+        }
+    });
+    tally.report("same", files.len(), start)
 }
 
 /// At most this much of each file: games read a piece of their largest archives, not all of them.

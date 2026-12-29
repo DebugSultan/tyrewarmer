@@ -249,7 +249,7 @@ fn now() -> u32 {
 }
 
 /// Reads any range from a disk that wants aligned memory and whole pages.
-fn read_pages(disk: &dyn Disk, offset: u64, out: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_pages(disk: &dyn Disk, offset: u64, out: &mut [u8]) -> io::Result<()> {
     let page = PAGE as u64;
     if offset.is_multiple_of(page) && out.len().is_multiple_of(PAGE) && (out.as_ptr() as usize).is_multiple_of(PAGE) {
         return disk.read(offset, out);
@@ -285,6 +285,17 @@ fn layout(ssd: u64, hdd: u64) -> io::Result<Layout> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "cache too small or drive too large"));
     }
     Ok(Layout { line, region, slots, lost_at, data_at })
+}
+
+/// Where, on an SSD that holds the cache of a drive, its last `bytes` or a little more begin, at a
+/// slot: see [`Cache::lend`].
+pub fn last_part(ssd: u64, hdd: u64, bytes: u64) -> io::Result<u64> {
+    let l = layout(ssd, hdd)?;
+    let taken = bytes.div_ceil(l.line);
+    if taken + 16 > u64::from(l.slots) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the cache is too small for that"));
+    }
+    Ok(l.data_at + (u64::from(l.slots) - taken) * l.line)
 }
 
 impl Cache {
@@ -452,7 +463,11 @@ impl Cache {
     }
 
     pub fn stats(&self) -> Stats {
-        let (c, used) = (&self.stats, self.state().index.len() as u64);
+        let c = &self.stats;
+        let (used, usable) = {
+            let st = self.state();
+            (st.index.len() as u64, st.index.usable())
+        };
         Stats {
             ssd_read: c.ssd_read.load(Relaxed),
             hdd_read: c.hdd_read.load(Relaxed),
@@ -461,10 +476,33 @@ impl Cache {
             skipped: c.skipped.load(Relaxed),
             damaged: c.damaged.load(Relaxed),
             used: used * self.line,
-            capacity: (self.ssd.len() - self.data_at) / self.line * self.line,
+            capacity: u64::from(usable) * self.line,
             line: self.line,
             broken: !self.working(),
         }
+    }
+
+    /// Lends the SSD from `offset` on, where a slot begins, to something else: copies stay out of
+    /// there. When it returns nobody uses that part any more. `None` takes it back.
+    pub fn lend(&self, offset: Option<u64>) {
+        let mut st = self.state();
+        let usable = offset.map_or(u32::MAX, |o| ((o - self.data_at) / self.line) as u32);
+        st.index.lend(usable);
+        while st.index.lent_in_use() {
+            drop(st);
+            std::thread::sleep(Duration::from_millis(1));
+            st = self.state();
+        }
+    }
+
+    /// Where the copies are.
+    pub fn ssd(&self) -> Arc<dyn Disk> {
+        self.ssd.clone()
+    }
+
+    /// What is known of the encrypted partitions.
+    pub fn encrypted(&self) -> Vec<Encrypted> {
+        self.witness.lock().unwrap().encrypted().to_vec()
     }
 
     fn slot_at(&self, slot: u32) -> u64 {
@@ -767,7 +805,7 @@ impl Cache {
             let owned = st.owns(fetch, n);
             match slot.take() {
                 // Only if no write happened since the data was read.
-                Some(slot) if owned && self.working() => {
+                Some(slot) if owned && self.working() && slot < st.index.usable() => {
                     st.index.commit(slot, n, sums[i], now());
                     self.stats.stored.fetch_add(self.line, Relaxed);
                 }
@@ -1154,7 +1192,7 @@ impl Disk for Cache {
                 updated.push((line, b));
             }
         }
-        let result = self.turns.wait(offset, data.len(), || self.hdd.write(offset, data));
+        let result = if self.hdd.sorts() { self.hdd.write(offset, data) } else { self.turns.wait(offset, data.len(), || self.hdd.write(offset, data)) };
         self.stats.written.fetch_add(data.len() as u64, Relaxed);
         let mut fresh = Vec::new();
         {
