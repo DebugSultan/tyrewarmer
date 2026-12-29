@@ -151,14 +151,10 @@ impl Served {
         };
         let helpers = cache.start_workers();
         let connect = || {
-            // After a crash of the service the session is still there, and reconnects on its own. But
-            // only to the port it knows, and who answers at another one is not us.
-            let found = initiator::sessions(&name)?;
-            let session = match &found[..] {
-                [f] if f.may_reach(entry.port) => f.session,
-                [] => initiator::login(&name, entry.port)?,
-                _ if initiator::end(&name, Duration::from_secs(10)) => initiator::login(&name, entry.port)?,
-                _ => return Err(error("Windows does not let go of an old connection: restart the computer")),
+            // After a crash of the service the session is still there.
+            let session = match initiator::recover(&name, entry.port, Duration::from_secs(20))? {
+                Some(s) => s,
+                None => initiator::login(&name, entry.port)?,
             };
             let number = initiator::drive_of(session, Duration::from_secs(20)).inspect_err(|_| drop(initiator::logout(&name, session, Duration::from_secs(5))))?;
             Ok::<_, io::Error>((session, number))
@@ -392,8 +388,10 @@ impl Service {
         }
         for (target, port) in self.leftover.lock().unwrap().iter().filter(|(_, port)| !port::reserved(*port)) {
             if port::reserve_only(*port).is_err() {
-                // Someone else is there: nothing of ours must go on talking to them.
-                for f in initiator::sessions(target).unwrap_or_default().iter().filter(|f| f.reaches(*port)) {
+                // Someone else is there: nothing of ours must go on talking to them. What does not
+                // work now is done at the next check. The drive being served has its own port.
+                let served = slots.iter().any(|s| s.served.is_some() && target_name(&s.entry) == *target);
+                for f in initiator::sessions(target).unwrap_or_default().iter().filter(|f| f.reaches(*port) || !served && f.may_reach(*port)) {
                     let _ = initiator::logout(target, f.session, Duration::ZERO);
                 }
             }

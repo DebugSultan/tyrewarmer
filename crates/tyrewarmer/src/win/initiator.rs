@@ -86,6 +86,21 @@ pub fn end(target: &str, patience: Duration) -> bool {
     sessions(target).is_ok_and(|left| left.is_empty())
 }
 
+/// The session left with a target, once it is seen to be connected to `port`. Windows reconnects on
+/// its own, but only to the port it knows: one that leads elsewhere, or nowhere, is ended.
+pub fn recover(target: &str, port: u16, patience: Duration) -> io::Result<Option<Session>> {
+    let end_at = Instant::now() + patience;
+    loop {
+        match &sessions(target)?[..] {
+            [] => return Ok(None),
+            [f] if f.reaches(port) => return Ok(Some(f.session)),
+            [f] if f.may_reach(port) && Instant::now() < end_at => std::thread::sleep(Duration::from_millis(50)),
+            _ if end(target, Duration::from_secs(10)) => return Ok(None),
+            _ => return Err(error("Windows does not let go of an old connection: restart the computer")),
+        }
+    }
+}
+
 fn all() -> io::Result<Vec<Found>> {
     limited(|| {
         let mut bytes = 0u32;
