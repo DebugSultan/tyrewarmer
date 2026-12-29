@@ -6,7 +6,7 @@ Keep your huge game library on a cheap hard drive and let a small SSD serve the
 blocks you actually use. The first load warms the cache, the next ones run at SSD
 speed. For Windows 11, with no custom kernel driver.
 
-> Status: prototype. Tested hard, but on one hard drive and in a virtual machine.
+> Status: prototype. Tested hard, but on a few hard drives and in a virtual machine.
 > Do not use it on data you have no copy of.
 
 ## Use
