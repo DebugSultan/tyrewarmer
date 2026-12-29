@@ -17,7 +17,7 @@ use crate::{
     disk::Disk,
     index::Index,
     turns::Turns,
-    witness::{self, Encrypted, Witness},
+    witness::{self, Encrypted, Seal, Witness},
 };
 use rustc_hash::FxHashMap;
 use std::{
@@ -34,7 +34,7 @@ use std::{
 };
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
-const MAGIC: &[u8; 8] = b"TYREWRM2";
+const MAGIC: &[u8; 8] = b"TYREWRM3";
 /// The index stays under ~100 MB of memory: larger caches use larger lines.
 const MAX_SLOTS: u64 = 2 << 20;
 const MIN_LINE: u64 = 64 << 10;
@@ -44,7 +44,8 @@ const MIN_REGION: u64 = 1 << 20;
 /// Offsets on the SSD.
 const MARKS_AT: u64 = PAGE as u64;
 const WITNESS_AT: u64 = MARKS_AT + MARKS as u64;
-const INDEX_AT: u64 = WITNESS_AT + witness::AREA as u64;
+const SEALS_AT: u64 = WITNESS_AT + witness::AREA as u64;
+const INDEX_AT: u64 = SEALS_AT + witness::SEALS as u64;
 /// Copies waiting to be written to the SSD. Beyond this, data is not cached.
 const MAX_WAITING: u64 = 256 << 20;
 /// How long a region must be quiet before its mark is removed.
@@ -291,7 +292,9 @@ impl Cache {
             let mut saved = Buf::new(witness::AREA);
             ssd.read(WITNESS_AT, &mut saved)?;
             start = Start::Changed;
-            if let Some((covered, known)) = Witness::verify(&*hdd, &saved) {
+            let mut seals = Buf::new(witness::SEALS);
+            ssd.read(SEALS_AT, &mut seals)?;
+            if let Some((covered, known)) = Witness::verify(&*hdd, &saved, &witness::load_seals(&seals)) {
                 encrypted = known;
                 let mut m = Buf::new(MARKS);
                 ssd.read(MARKS_AT, &mut m)?;
@@ -358,6 +361,8 @@ impl Cache {
             cache.save_marks(&cache.marks.lock().unwrap())?;
         }
         cache.save_witness(&cache.witness.lock().unwrap())?;
+        // Broken from the first write on. If this is lost, the old seals do not match any more.
+        cache.save_seals(&[])?;
         if !keeping {
             // Last, once everything it vouches for is durable.
             cache.ssd.flush()?;
@@ -823,20 +828,43 @@ impl Cache {
         self.witness.lock().unwrap().covered.clone()
     }
 
+    /// Encrypted partitions, by their start, for which [`Cache::learn`] should be called as soon as
+    /// they are unlocked: the locked ones, and those whose file table grew.
+    pub fn unlearned(&self) -> Vec<u64> {
+        self.witness.lock().unwrap().unlearned()
+    }
+
     /// Learns how to tell whether the encrypted partition that begins at `start` was used elsewhere,
     /// from its volume, unlocked.
     pub fn learn(&self, start: u64, volume: &dyn Disk) -> io::Result<()> {
-        // Before anything is locked: to read a volume of ours Windows may have to write to it.
-        let places = Encrypted::find(start, volume)?;
-        // A write to those places that is under way now is not noted: at worst the drive looks
-        // changed at the next start, and the cache is emptied.
-        let mut witness = self.witness.lock().unwrap();
-        *witness = witness.learn(&*self.hdd, places)?;
-        if self.working() {
-            self.save_witness(&witness)?;
-            self.ssd.flush()?;
+        // The first time tells where to look for changes made while looking.
+        for _ in 0..2 {
+            let before = self.witness.lock().unwrap().table_record(&*self.hdd, start);
+            // Before anything is locked: to read a volume of ours Windows may have to write to it.
+            let found = Encrypted::find(start, volume)?;
+            // A write to those places that is under way now is not noted: at worst the drive looks
+            // changed at the next start, and the cache is emptied.
+            let mut witness = self.witness.lock().unwrap();
+            *witness = witness.learn(&*self.hdd, found)?;
+            let steady = before.is_some() && witness.table_record(&*self.hdd, start) == before;
+            if !steady {
+                witness.forget_table(start);
+            }
+            if self.working() {
+                self.save_witness(&witness)?;
+                self.ssd.flush()?;
+            }
+            if steady {
+                break;
+            }
         }
         Ok(())
+    }
+
+    fn save_seals(&self, seals: &[Seal]) -> io::Result<()> {
+        let mut b = Buf::new(witness::SEALS);
+        witness::save_seals(seals, &mut b);
+        self.ssd.write(SEALS_AT, &b)
     }
 
     fn save_witness(&self, witness: &Witness) -> io::Result<()> {
@@ -923,23 +951,29 @@ impl Cache {
 
     /// Stops the fillers and leaves everything durable. No reads or writes may follow.
     pub fn close(&self) -> io::Result<()> {
+        // As the drive is now, also for partitions created in the meantime. The file tables are read
+        // through the cache, which has most of them and can still store the rest.
+        let left = self.working().then(|| {
+            let known = self.witness.lock().unwrap().encrypted().to_vec();
+            let witness = Witness::observe(&*self.hdd, &known)?;
+            let seals = witness.seal(&*self.hdd, self);
+            Ok::<_, io::Error>((witness, seals))
+        });
         self.settle();
         self.state().closing = true;
         self.fill_ready.notify_all();
         self.read_ready.notify_all();
         self.hdd.flush()?;
-        if !self.working() {
+        let Some(left) = left.filter(|_| self.working()) else {
             self.safe();
             // Both, if possible: the note could get lost, for example if the system disk is
             // brought back to how it was.
             let _ = self.void();
             return Ok(());
-        }
-        // Take the layout of the drive as it is now, for partitions created in the meantime.
-        let mut witness = self.witness.lock().unwrap();
-        *witness = Witness::observe(&*self.hdd, witness.encrypted())?;
+        };
+        let (witness, seals) = left?;
         self.save_witness(&witness)?;
-        drop(witness);
+        self.save_seals(&seals)?;
         self.state().index.mark_all_dirty();
         self.maintain(Duration::ZERO)?;
         let mut lost = Buf::new(Index::lost_len(self.state().index.slots()));

@@ -193,11 +193,12 @@ impl Served {
 
     /// An encrypted volume can be watched only from when it is unlocked.
     fn learn(&self) {
-        if self.cache.locked().is_empty() {
+        let (unlearned, locked) = (self.cache.unlearned(), self.cache.locked());
+        if unlearned.is_empty() {
             return;
         }
-        for (v, _) in self.volumes().iter().filter(|(v, _)| self.cache.locked().iter().any(|l| l.0 == v.place.0)) {
-            if v.content().and_then(|c| self.cache.learn(v.place.0, &c)).is_ok() {
+        for (v, _) in self.volumes().iter().filter(|(v, _)| unlearned.contains(&v.place.0)) {
+            if v.content().and_then(|c| self.cache.learn(v.place.0, &c)).is_ok() && locked.iter().any(|l| l.0 == v.place.0) {
                 log(format!("{}: {} was unlocked, its copies are kept from now on", self.entry.model, v.letter));
             }
         }

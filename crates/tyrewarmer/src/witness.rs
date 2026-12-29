@@ -1,20 +1,27 @@
 //! Detects that the hard drive was changed while TyreWarmer was not looking.
 //!
 //! A drive that was used without us, by another system or after being brought back online, would
-//! make the cached copies wrong. File systems leave traces in a few known places every time they
-//! are mounted for writing: NTFS updates the restart area of its log and its volume record. The
-//! recent contents of those places are recorded *before* they are written, so also after a power
-//! failure the drive must match one of them. If it does not, the cache is emptied.
+//! make the cached copies wrong. Two things tell:
 //!
-//! On a volume encrypted by BitLocker those places can be found only while it is unlocked, but
-//! then they can be watched as they are, encrypted: the same data always looks the same there.
+//! * The places that almost every driver changes as soon as it mounts a volume for writing: for NTFS
+//!   the restart area of the log and the volume record. Their recent contents are recorded *before*
+//!   they are written, so also after a power failure the drive must match one of them.
+//! * A [`Seal`] on each volume, made when the drive is left in good order: a fingerprint of the whole
+//!   file table, where every change to a file leaves a trace. Some drivers, like ntfs-3g on Linux,
+//!   leave no other. After a power failure there is no seal, but those drivers do not write to a
+//!   volume whose log says that it is in use: if it does not say so, its copies are not trusted.
+//!
+//! On a volume encrypted by BitLocker all this can be found only while it is unlocked, but then it
+//! can be watched as it is, encrypted: the same data always looks the same there. What the log says
+//! cannot be read, so without a seal its copies are not trusted.
 
 use crate::{
-    buf::{Buf, PAGE},
+    buf::PAGE,
     disk::Disk,
+    ntfs::{read, Run, Volume},
 };
 use std::io;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 const HISTORY: usize = 16;
 const ENTRY: usize = 16 + HISTORY * 8;
@@ -24,8 +31,12 @@ pub const AREA: usize = 4 * PAGE;
 const PER_PAGE: usize = (PAGE - HEADER) / ENTRY;
 const MAX: usize = PER_PAGE * AREA / PAGE;
 
-/// Places in one volume.
-const PLACES: usize = 4;
+/// Size of the seals on the SSD.
+pub const SEALS: usize = 8 * PAGE;
+
+/// Places in one volume, and which of them is the record of the file table itself.
+const PLACES: usize = 5;
+const TABLE: usize = 1;
 
 struct Place {
     offset: u64,
@@ -43,11 +54,23 @@ pub struct Witness {
     pub locked: Vec<(u64, u64)>,
 }
 
-/// An encrypted partition that was unlocked at least once, and the places found then.
+/// An encrypted partition that was unlocked at least once, and what was found then.
 #[derive(Clone)]
 pub struct Encrypted {
     start: u64,
     places: Vec<(u64, usize)>,
+    /// Where its file table is, or nothing if that could have changed since.
+    table: Vec<Run>,
+}
+
+/// How a volume was left.
+pub struct Seal {
+    /// Of the partition.
+    start: u64,
+    /// Fingerprint of the file table.
+    print: u64,
+    /// Where the table is, if the volume is encrypted.
+    table: Vec<Run>,
 }
 
 struct Partition {
@@ -57,15 +80,6 @@ struct Partition {
 
 fn le(b: &[u8], at: usize, len: usize) -> u64 {
     b[at..at + len].iter().rev().fold(0, |v, b| v << 8 | u64::from(*b))
-}
-
-fn read(disk: &dyn Disk, offset: u64, len: usize) -> io::Result<Buf> {
-    if offset.checked_add(len as u64).is_none_or(|end| end > disk.len()) || !offset.is_multiple_of(512) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut b = Buf::new(len);
-    disk.read(offset, &mut b)?;
-    Ok(b)
 }
 
 /// Partitions, and the places where the partition table itself is.
@@ -97,57 +111,23 @@ fn is_encrypted(disk: &dyn Disk, p: &Partition) -> bool {
     p.start < p.end && p.end <= disk.len() && read(disk, p.start, 512).is_ok_and(|boot| &boot[3..11] == b"-FVE-FS-")
 }
 
-/// Where an NTFS volume leaves its traces: boot sector, first four MFT records (the last is the
-/// volume record), and the two restart pages of the log.
-fn ntfs_places(disk: &dyn Disk, p: &Partition) -> Option<Vec<(u64, usize)>> {
-    let boot = read(disk, p.start, 512).ok()?;
-    if &boot[3..11] != b"NTFS    " || p.end > disk.len() || p.end <= p.start {
-        return None;
-    }
-    let cluster = le(&boot, 11, 2) * match boot[13] {
-        n @ 0..=128 => u64::from(n),
-        n => 1 << (256 - u32::from(n)).min(12),
-    };
-    let record = match boot[64] as i8 {
-        n if n < 0 => 1u64 << (-i32::from(n)).min(16),
-        n => n as u64 * cluster,
-    };
-    if cluster == 0 || !(512..=65536).contains(&record) {
-        return None;
-    }
-    let mft = p.start + le(&boot, 48, 8).checked_mul(cluster)?;
-    let records = read(disk, mft, record as usize * 4).ok()?;
-    let log = &records[record as usize * 2..][..record as usize];
-    if &log[..4] != b"FILE" {
-        return None;
-    }
-    // Find the first extent of the data attribute of $LogFile.
-    let mut at = le(log, 20, 2) as usize;
-    while at + 64 < log.len() && le(log, at, 4) != 0xffff_ffff {
-        let (kind, len) = (le(log, at, 4), le(log, at + 4, 4) as usize);
-        if kind == 0x80 && log[at + 8] == 1 {
-            let runs = at + le(log, at + 32, 2) as usize;
-            let head = *log.get(runs)?;
-            let (l, o) = (usize::from(head & 15), usize::from(head >> 4));
-            if l == 0 || o == 0 || l > 8 || o > 8 || runs + 1 + l + o > log.len() {
-                return None;
-            }
-            let start = p.start + le(log, runs + 1 + l, o).checked_mul(cluster)?;
-            return (start + 8192 <= p.end).then(|| vec![(p.start, 512), (mft, record as usize * 4), (start, 4096), (start + 4096, 4096)]);
+fn print(disk: &dyn Disk, table: &[Run]) -> io::Result<u64> {
+    const STEP: u64 = 1 << 20;
+    let mut all = Xxh3::new();
+    for (start, len) in table {
+        for at in (0..*len).step_by(STEP as usize) {
+            all.update(&read(disk, start + at, STEP.min(len - at) as usize)?);
         }
-        if len < 16 {
-            return None;
-        }
-        at += len;
     }
-    None
+    Ok(all.digest())
 }
 
 impl Encrypted {
-    /// Finds the places of the partition that begins at `start` in its volume, unlocked.
+    /// Looks into the volume, unlocked, of the partition that begins at `start`.
     pub fn find(start: u64, volume: &dyn Disk) -> io::Result<Self> {
-        let places = ntfs_places(volume, &Partition { start: 0, end: volume.len() }).ok_or(io::ErrorKind::InvalidData)?;
-        Ok(Self { start, places: places.into_iter().map(|(at, len)| (start + at, len)).collect() })
+        let found = Volume::open(volume, 0, volume.len()).and_then(|v| Some((v.places()?, v.table()?)));
+        let (places, table) = found.ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Self { start, places: places.into_iter().map(|(at, len)| (start + at, len)).collect(), table: table.into_iter().map(|(at, len)| (start + at, len)).collect() })
     }
 }
 
@@ -164,7 +144,7 @@ impl Witness {
                     continue;
                 };
                 (e.places.clone(), Some(e))
-            } else if let Some(places) = ntfs_places(disk, p) {
+            } else if let Some((places, _)) = Volume::open(disk, p.start, p.end).and_then(|v| Some((v.places()?, v.table()?))) {
                 (places, None)
             } else {
                 continue;
@@ -203,10 +183,43 @@ impl Witness {
         &self.encrypted
     }
 
+    /// Encrypted partitions, by their start, that must be looked into while they are unlocked.
+    pub fn unlearned(&self) -> Vec<u64> {
+        let grown = self.encrypted.iter().filter(|e| e.table.is_empty()).map(|e| e.start);
+        self.locked.iter().map(|l| l.0).chain(grown).collect()
+    }
+
+    /// Fingerprint of the record of the file table of an encrypted partition, if no write to it is
+    /// under way. It changes when the table grows.
+    pub fn table_record(&self, disk: &dyn Disk, start: u64) -> Option<u64> {
+        let (at, len) = self.encrypted.iter().find(|e| e.start == start)?.places[TABLE];
+        let noted = self.places.iter().find(|p| p.offset == at)?.history[0];
+        (xxh3_64(&read(disk, at, len).ok()?) == noted).then_some(noted)
+    }
+
+    /// Where the table of an encrypted partition is has to be found again.
+    pub fn forget_table(&mut self, start: u64) {
+        self.encrypted.iter_mut().filter(|e| e.start == start).for_each(|e| e.table.clear());
+    }
+
+    /// Puts a seal on the volumes, as they are now. The tables are read from `fast`, which must have
+    /// the same content as `disk`.
+    pub fn seal(&self, disk: &dyn Disk, fast: &dyn Disk) -> Vec<Seal> {
+        let one = |(start, end): &(u64, u64)| {
+            let (table, encrypted) = match self.encrypted.iter().find(|e| e.start == *start) {
+                Some(e) => (e.table.clone(), true),
+                None => (Volume::open(disk, *start, *end)?.table()?, false),
+            };
+            let print = if table.is_empty() { None } else { print(fast, &table).ok() }?;
+            Some(Seal { start: *start, print, table: if encrypted { table } else { vec![] } })
+        };
+        self.covered.iter().filter_map(one).collect()
+    }
+
     /// Whether the drive is as it was left, according to a saved record: `None` means that nothing
     /// can be trusted. Otherwise the parts, in bytes, that cannot have changed without a trace, and
     /// what is known of the encrypted ones.
-    pub fn verify(disk: &dyn Disk, saved: &[u8]) -> Option<(Vec<(u64, u64)>, Vec<Encrypted>)> {
+    pub fn verify(disk: &dyn Disk, saved: &[u8], seals: &[Seal]) -> Option<(Vec<(u64, u64)>, Vec<Encrypted>)> {
         let mut known = Vec::new();
         for page in saved.as_chunks::<PAGE>().0 {
             if le(page, 0, 8) != xxh3_64(&page[8..]) {
@@ -227,14 +240,27 @@ impl Witness {
         // The layout is unchanged too, being one of the places, so it can be read again.
         let (mut covered, mut encrypted) = (Vec::new(), Vec::new());
         for p in partitions(disk).ok()?.0 {
+            let seal = seals.iter().find(|s| s.start == p.start);
+            let intact = |table: &[Run]| seal.map(|s| print(disk, table).is_ok_and(|now| now == s.print));
             if is_encrypted(disk, &p) {
                 let places: Vec<(u64, usize)> = known.iter().filter(|(at, _, e)| *e && (p.start..p.end).contains(at)).map(|(at, len, _)| (*at, *len)).collect();
-                if places.len() == PLACES {
-                    covered.push((p.start, p.end));
-                    encrypted.push(Encrypted { start: p.start, places });
+                let Some(seal) = seal.filter(|_| places.len() == PLACES) else { continue };
+                if intact(&seal.table) != Some(true) {
+                    return None;
                 }
-            } else if ntfs_places(disk, &p).is_some_and(|places| places.iter().all(|(offset, _)| known.iter().any(|k| k.0 == *offset))) {
                 covered.push((p.start, p.end));
+                encrypted.push(Encrypted { start: p.start, places, table: seal.table.clone() });
+            } else if let Some(v) = Volume::open(disk, p.start, p.end) {
+                let (Some(places), Some(table)) = (v.places(), v.table()) else { continue };
+                if !places.iter().all(|(offset, _)| known.iter().any(|k| k.0 == *offset)) {
+                    continue;
+                }
+                match intact(&table) {
+                    Some(true) => covered.push((p.start, p.end)),
+                    Some(false) => return None,
+                    None if v.in_use() => covered.push((p.start, p.end)),
+                    None => {}
+                }
             }
         }
         Some((covered, encrypted))
@@ -274,5 +300,41 @@ impl Witness {
                 p.history[0] = xxh3_64(&p.now);
             }
         }
+        for e in &mut self.encrypted {
+            let (at, len) = e.places[TABLE];
+            if offset < at + len as u64 && at < offset + data.len() as u64 {
+                e.table.clear();
+            }
+        }
     }
+}
+
+/// The seals as they are saved: a checksum, how many they are, and then each of them.
+pub fn save_seals(seals: &[Seal], area: &mut [u8]) {
+    area.fill(0);
+    let (mut all, mut count) = (vec![0, 0], 0);
+    for s in seals {
+        // One that does not fit is lost, and with it only the copies of that volume.
+        if (all.len() + 3 + s.table.len() * 2) * 8 <= area.len() {
+            all.extend([s.start, s.print, s.table.len() as u64]);
+            all.extend(s.table.iter().flat_map(|r| [r.0, r.1]));
+            count += 1;
+        }
+    }
+    all[1] = count;
+    for (n, out) in all.iter().zip(area.as_chunks_mut::<8>().0) {
+        *out = n.to_le_bytes();
+    }
+    let sum = xxh3_64(&area[8..]);
+    area[..8].copy_from_slice(&sum.to_le_bytes());
+}
+
+/// If they were not written well, it is as if there were none.
+pub fn load_seals(area: &[u8]) -> Vec<Seal> {
+    let mut all = area.as_chunks::<8>().0.iter().map(|n| u64::from_le_bytes(*n));
+    let mut next = || all.next().unwrap_or(0);
+    if next() != xxh3_64(&area[8..]) {
+        return vec![];
+    }
+    (0..next()).map(|_| Seal { start: next(), print: next(), table: (0..next()).map(|_| (next(), next())).collect() }).collect()
 }

@@ -146,7 +146,55 @@ impl Disk for Sim {
     }
 }
 
-/// A drive with one NTFS volume, as far as `Witness` can tell.
+/// A record of the file table, with these attributes.
+fn record(attributes: &[Vec<u8>]) -> [u8; 1024] {
+    let mut r = [0; 1024];
+    r[..4].copy_from_slice(b"FILE");
+    (r[4], r[6], r[20]) = (48, 3, 56);
+    let mut at = 56;
+    for a in attributes {
+        r[at..at + a.len()].copy_from_slice(a);
+        at += a.len();
+    }
+    r[at..at + 4].fill(0xff);
+    // The end of each sector is kept in the header, to notice what was written in part.
+    r[48..50].copy_from_slice(&[9, 9]);
+    for (n, last) in [510, 1022].into_iter().enumerate() {
+        r.copy_within(last..last + 2, 50 + n * 2);
+        r[last..last + 2].copy_from_slice(&[9, 9]);
+    }
+    r
+}
+
+/// The part of the content of a file that begins at `piece`, in clusters. Runs are pairs of length
+/// and distance from the one before.
+fn content(piece: u64, size: u64, runs: &[(u8, i16)]) -> Vec<u8> {
+    let mut a = vec![0; 64];
+    (a[0], a[8], a[32]) = (0x80, 1, 64);
+    a[16..24].copy_from_slice(&piece.to_le_bytes());
+    a[48..56].copy_from_slice(&size.to_le_bytes());
+    for (len, jump) in runs {
+        a.extend([0x21, *len]);
+        a.extend(jump.to_le_bytes());
+    }
+    a.push(0);
+    a.resize(a.len().next_multiple_of(8), 0);
+    a[4] = a.len() as u8;
+    a
+}
+
+/// One of the two restart pages of the log.
+fn restart(age: u64, in_use: bool) -> Vec<u8> {
+    let mut p = vec![0; 4096];
+    p[..4].copy_from_slice(b"RSTR");
+    p[24] = 48;
+    p[48..56].copy_from_slice(&age.to_le_bytes());
+    p[62] = if in_use { 0 } else { 2 };
+    p
+}
+
+/// A drive with one NTFS volume, as far as `Witness` can tell, that Windows is using. The file table
+/// is in three pieces, and only the first is written in its own record.
 fn drive(rng: &mut Rng) -> Vec<u8> {
     let mut d = vec![0u8; HDD];
     for c in d.chunks_mut(8) {
@@ -161,18 +209,32 @@ fn drive(rng: &mut Rng) -> Vec<u8> {
     boot[3..11].copy_from_slice(b"NTFS    ");
     boot[11..13].copy_from_slice(&512u16.to_le_bytes());
     boot[13] = 8;
-    boot[48..56].copy_from_slice(&256u64.to_le_bytes()); // MFT 1 MiB into the volume
+    boot[48..56].copy_from_slice(&256u64.to_le_bytes()); // file table 1 MiB into the volume
     boot[64] = -10i8 as u8; // records of 1 KiB
-    let log = &mut d[PART + MB + 2048..PART + MB + 3072];
-    log.fill(0);
-    log[..4].copy_from_slice(b"FILE");
-    log[20] = 56;
-    let a = &mut log[56..];
-    (a[0], a[4], a[8], a[32]) = (0x80, 72, 1, 64);
-    a[64..68].copy_from_slice(&[0x21, 2, 0x00, 0x02]); // 2 clusters at 512: 2 MiB
+    set_table(&mut d, TABLE_SIZE);
+    d[LOG as usize..][..4096].copy_from_slice(&restart(1, true));
+    d[LOG as usize + 4096..][..4096].copy_from_slice(&restart(2, true));
     d
 }
+/// Writes the records that say where the file table is.
+fn set_table(d: &mut [u8], size: u64) {
+    let mut list = vec![0; 24];
+    (list[0], list[4], list[16], list[20]) = (0x20, 88, 64, 24);
+    for (piece, record) in [(0u64, 0), (8, 15)] {
+        let mut e = [0; 32];
+        (e[0], e[4], e[16]) = (0x80, 32, record);
+        e[8..16].copy_from_slice(&piece.to_le_bytes());
+        list.extend(e);
+    }
+    let put = |d: &mut [u8], n: usize, r: [u8; 1024]| d[PART + MB + n * 1024..][..1024].copy_from_slice(&r);
+    put(d, 0, record(&[list, content(0, size, &[(8, 256)])]));
+    put(d, 2, record(&[content(0, 2 * MB as u64, &[(2, 512)])])); // the log, 2 MiB into the volume
+    put(d, 15, record(&[content(8, 0, &[(4, 900), (4, -100)])]));
+}
 const LOG: u64 = (PART + 2 * MB) as u64;
+const TABLE_SIZE: u64 = 15 * 4096;
+/// The last record of the table, in its last piece, and the first after it.
+const LAST_RECORD: usize = PART + 800 * 4096 + 3 * 4096 - 1024;
 
 /// What is written on the system disk.
 #[derive(Default)]
@@ -248,12 +310,17 @@ fn place(rng: &mut Rng) -> (u64, usize) {
     let sectors = [1, 8, 8, 16, 128, 200, 1024][rng.below(7)];
     let zone = [0, 9 * MB, 18 * MB, 30 * MB][rng.below(4)] + PART + 4 * MB;
     let at = if rng.below(4) == 0 { rng.below(HDD / 512) } else { zone / 512 + rng.below(2048) };
-    let at = at.min(HDD / 512 - sectors);
-    ((at * 512) as u64, sectors * 512)
+    let (at, len) = (at.min(HDD / 512 - sectors) * 512, sectors * 512);
+    // Without a volume that can be recognised, nothing would be kept at the next start.
+    let needed = [(0, 512), (PART, 512), (PART + MB, 16 << 10), (LOG as usize, 8192)];
+    if needed.iter().any(|(from, n)| at < from + n && *from < at + len) {
+        return place(rng);
+    }
+    (at as u64, len)
 }
 
 fn sometimes_log(rng: &mut Rng, cache: &Cache, model: Option<&mut Vec<u8>>) {
-    let data = rng.next().to_le_bytes().repeat(512);
+    let data = restart(rng.next(), true);
     let at = LOG + 4096 * rng.below(2) as u64;
     if cache.write(at, &data).is_ok() {
         if let Some(m) = model {
@@ -527,20 +594,108 @@ fn an_encrypted_volume_is_kept_once_it_was_unlocked() {
     assert!(matches!(m.start, Start::Kept { lines, clean: true } if lines == all), "{:?}", m.start);
     assert_eq!(m.cache.locked(), []);
 
-    // The log is written as always, also just before a power failure.
-    let log = PART + 2 * MB;
-    m.cache.write(log as u64, &[7; 4096]).unwrap();
-    let (hdd, ssd) = m.crash(&mut Rng(3));
-    let m = use_it(hdd.clone(), ssd);
-    assert!(matches!(m.start, Start::Kept { lines: 1.., .. }), "{:?}", m.start);
+    // Used elsewhere, where the log is written too, or only the record of the file.
+    let (hdd, ssd) = m.close();
+    for trace in [LOG as usize + 100, LAST_RECORD + 500] {
+        let mut hdd = hdd.clone();
+        hdd[trace] ^= 1;
+        hdd[20 * MB] ^= 1;
+        let m = use_it(hdd, ssd.clone());
+        assert_eq!(m.start, Start::Changed);
+        drop(m.close());
+    }
 
-    // Used elsewhere, where the log is written too.
-    let (mut hdd, ssd) = m.close();
-    hdd[log + 100] ^= 1;
-    hdd[20 * MB] ^= 1;
+    // Nothing tells whether Windows had let go of it before a power failure.
     let m = use_it(hdd, ssd);
-    assert_eq!(m.start, Start::Changed);
+    m.cache.write(LOG, &[7; 4096]).unwrap();
+    let (hdd, ssd) = m.crash(&mut Rng(3));
+    let m = use_it(hdd, ssd);
+    assert!(matches!(m.start, Start::Kept { lines: 0, .. }), "{:?}", m.start);
+    assert_eq!(m.cache.locked(), [(PART as u64, HDD as u64)]);
     drop(m.close());
+}
+
+#[test]
+fn the_file_table_of_an_encrypted_volume_is_looked_for_again_when_it_grows() {
+    let mut plain = drive(&mut Rng(15));
+    let all = (HDD - PART) / 65536;
+    // As if it were encrypted by turning over every bit.
+    let encrypt = |plain: &[u8]| {
+        let mut hdd = plain.to_vec();
+        scramble(&mut hdd[PART..]);
+        hdd[PART..PART + 512].fill(0);
+        hdd[PART + 3..PART + 11].copy_from_slice(b"-FVE-FS-");
+        hdd
+    };
+    let unlocked = |plain: &[u8]| Sim::new(plain[PART..].to_vec(), &Arc::new(Power(i64::MAX.into())));
+    let table = PART + MB;
+    for again in [true, false] {
+        let m = Machine::boot(encrypt(&plain), vec![0; 48 * MB], i64::MAX).unwrap();
+        m.cache.learn(PART as u64, &*unlocked(&plain)).unwrap();
+        assert!(m.cache.unlearned().is_empty());
+        let size = TABLE_SIZE + if again { 4096 } else { 0 };
+        set_table(&mut plain, size);
+        m.cache.write(table as u64, &encrypt(&plain)[table..table + 4096]).unwrap();
+        assert_eq!(m.cache.unlearned(), [PART as u64]);
+        if again {
+            m.cache.learn(PART as u64, &*unlocked(&plain)).unwrap();
+            assert!(m.cache.unlearned().is_empty());
+        }
+        m.compare("encrypted");
+        let (mut hdd, ssd) = m.close();
+        let m = Machine::boot(hdd.clone(), ssd.clone(), i64::MAX).unwrap();
+        let expected = if again { all } else { 0 };
+        assert!(matches!(m.start, Start::Kept { lines, .. } if lines == expected), "{again} {:?}", m.start);
+        drop(m.close());
+        // In the part that was added.
+        hdd[LAST_RECORD + 4096] ^= 1;
+        let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+        assert!(!matches!(m.start, Start::Kept { lines: 1.., .. }), "{again} {:?}", m.start);
+        drop(m.close());
+    }
+}
+
+/// Like ntfs-3g on Linux, which leaves no other trace.
+#[test]
+fn a_file_changed_elsewhere_is_noticed_by_its_record() {
+    let (hdd, ssd) = warm(&mut Rng(16));
+    let table = PART + MB;
+    for record in [table + 20 * 1024, PART + 900 * 4096, PART + 800 * 4096, LAST_RECORD] {
+        let mut hdd = hdd.clone();
+        hdd[record + 300] ^= 1;
+        hdd[25 * MB] ^= 1;
+        let m = Machine::boot(hdd, ssd.clone(), i64::MAX).unwrap();
+        assert_eq!(m.start, Start::Changed, "record at {record:#x}");
+        m.compare("used elsewhere");
+        drop(m.close());
+    }
+    // Written by us, it is as it should be.
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.cache.write(LAST_RECORD as u64, &[5; 1024]).unwrap();
+    let (hdd, ssd) = m.close();
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    assert!(matches!(m.start, Start::Kept { lines, clean: true } if lines > 600), "{:?}", m.start);
+    drop(m.close());
+}
+
+/// The drivers that leave no trace write only to a volume whose log says that nobody uses it.
+#[test]
+fn after_a_power_failure_only_a_volume_in_use_is_trusted() {
+    let mut rng = Rng(17);
+    let (hdd, ssd) = warm(&mut rng);
+    for (pages, trusted) in [([(5, true), (4, false)], true), ([(4, true), (5, false)], false), ([(5, false), (5, true)], false), ([(6, false), (7, false)], false)] {
+        let m = Machine::boot(hdd.clone(), ssd.clone(), i64::MAX).unwrap();
+        for (n, (age, in_use)) in pages.into_iter().enumerate() {
+            m.cache.write(LOG + n as u64 * 4096, &restart(age, in_use)).unwrap();
+        }
+        m.hdd.flush().unwrap();
+        let (hdd, ssd) = m.crash(&mut rng);
+        let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+        let Start::Kept { lines, clean: false } = m.start else { panic!("{:?}", m.start) };
+        assert_eq!(lines > 500, trusted, "{pages:?}: {lines}");
+        m.compare("after the power failure");
+        drop(m.close());
+    }
 }
 
 #[test]

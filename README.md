@@ -46,7 +46,8 @@ room on the SSD.
     cargo build --release --target x86_64-pc-windows-gnu      from Linux, with mingw-w64
 
 The engine also builds and is tested on Linux: `cargo test`, and `scripts/torture.sh`
-for random power failures, broken SSDs and concurrent requests.
+for random power failures, broken SSDs and concurrent requests. `scripts/elsewhere.sh`
+checks that nothing old is kept after the NTFS drivers of Linux used the drive.
 
 ## Documents (in Italian)
 
