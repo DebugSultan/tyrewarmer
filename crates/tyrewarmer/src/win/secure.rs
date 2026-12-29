@@ -14,7 +14,7 @@ use windows::{
         NetworkManagement::IpHelper::*,
         Networking::WinSock::AF_INET,
         Security::{Authorization::*, *},
-        Storage::FileSystem::SetFileValidData,
+        Storage::FileSystem::{CreateDirectoryW, SetFileValidData},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
@@ -24,13 +24,25 @@ pub const PRIVATE: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// As above, and everyone can read.
 pub const READABLE: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 
-/// Creates a folder if needed, and in any case sets its owner and permissions.
+/// Creates a folder with these permissions, or sets them if it is there already.
+///
+/// Anyone may have made it first, to leave in it something that we would trust: in that case it is
+/// refused, and what is inside is not touched.
 pub fn folder(path: &Path, sddl: &str) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    if fs::symlink_metadata(path)?.is_symlink() {
-        return Err(error(format!("{} is a link", path.display())));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let (path, d) = (wide(path), Descriptor::new(sddl)?);
+    let (name, d) = (wide(path), Descriptor::new(sddl)?);
+    // SAFETY: the name is terminated, and the descriptor outlives the call.
+    match unsafe { CreateDirectoryW(PCWSTR(name.as_ptr()), Some(&d.get())) } {
+        Ok(()) => return Ok(()),
+        Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+        Err(e) => return Err(e.into()),
+    }
+    if fs::symlink_metadata(path)?.is_symlink() || !of_administrators(&name)? {
+        return Err(error(format!("{} was not made by TyreWarmer: remove it or rename it, then try again", path.display())));
+    }
+    let path = name;
     let (mut owner, mut dacl, mut has, mut default) = (PSID::default(), std::ptr::null_mut(), false.into(), false.into());
     // SAFETY: the owner and the list point inside the descriptor, which outlives the calls.
     unsafe {
@@ -40,6 +52,18 @@ pub fn folder(path: &Path, sddl: &str) -> io::Result<()> {
         SetNamedSecurityInfoW(PCWSTR(path.as_ptr()), SE_FILE_OBJECT, info, Some(owner), None, Some(dacl), None).ok()?;
     }
     Ok(())
+}
+
+/// Whether only an administrator, or the system, can have made this.
+fn of_administrators(path: &[u16]) -> io::Result<bool> {
+    let (mut owner, mut d) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+    // SAFETY: the path is terminated; the owner points inside the descriptor, freed at the end.
+    unsafe {
+        GetNamedSecurityInfoW(PCWSTR(path.as_ptr()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, &mut d).ok()?;
+        let good = [WinBuiltinAdministratorsSid, WinLocalSystemSid].into_iter().any(|k| IsWellKnownSid(owner, k).as_bool());
+        LocalFree(Some(HLOCAL(d.0)));
+        Ok(good)
+    }
 }
 
 /// Permissions in the form Windows wants.

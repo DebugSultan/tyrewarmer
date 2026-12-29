@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Until then nothing is written there, not even the log.
+static FOLDER_IS_OURS: AtomicBool = AtomicBool::new(false);
 const FIRST_PORT: u16 = 32600;
 /// After this long a login that nobody waits for any more has ended.
 const LOGIN_ENDS: Duration = Duration::from_secs(120);
@@ -38,6 +40,9 @@ pub fn data_folder() -> PathBuf {
 }
 
 pub fn log(what: impl AsRef<str>) {
+    if !FOLDER_IS_OURS.load(SeqCst) {
+        return;
+    }
     static LOCK: Mutex<()> = Mutex::new(());
     let _one = LOCK.lock();
     let path = data_folder().join("log.txt");
@@ -244,6 +249,7 @@ pub struct Service {
 impl Service {
     pub fn new() -> io::Result<Arc<Self>> {
         secure::folder(&data_folder(), secure::READABLE)?;
+        FOLDER_IS_OURS.store(true, SeqCst);
         let config = config::load(&Self::config_path())?;
         let slots = config.disks.into_iter().map(|entry| Slot { entry, served: None, problem: "starting".into() }).collect();
         Ok(Arc::new(Self { slots: Mutex::new(slots), leftover: Mutex::new(config.leftover), since: Instant::now(), seen: Mutex::default(), stopping: Mutex::new(false), wake: Condvar::new() }))

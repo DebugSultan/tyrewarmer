@@ -35,13 +35,19 @@ fn program() -> PathBuf {
 
 fn wait(s: &Service, state: ServiceState) -> io::Result<()> {
     let end = Instant::now() + PATIENCE;
-    while s.query_status().map_err(other)?.current_state != state {
+    loop {
+        let now = s.query_status().map_err(other)?.current_state;
+        if now == state {
+            return Ok(());
+        }
+        if now == ServiceState::Stopped {
+            return Err(error(format!("the service does not start: see {}", service::data_folder().join("log.txt").display())));
+        }
         if Instant::now() > end {
             return Err(error("the service does not respond"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
 }
 
 fn stop(s: &Service) -> io::Result<()> {
@@ -66,10 +72,11 @@ pub fn install() -> io::Result<()> {
         }
         stop(s)?;
     }
+    // The service would do it too, but here the user gets to know what is wrong.
+    secure::folder(&service::data_folder(), secure::READABLE)?;
     // The part of Windows that talks to us. It starts together with our service, if it may.
     let i = manager.open_service(INITIATOR, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG).map_err(other)?;
     if i.query_config().map_err(other)?.start_type == ServiceStartType::Disabled {
-        secure::folder(&service::data_folder(), secure::PRIVATE)?;
         fs::write(was_disabled(), "")?;
         set_start(&i, false)?;
     }
