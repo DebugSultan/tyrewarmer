@@ -8,6 +8,8 @@ const DATA: u64 = 0x80;
 const END: u64 = 0xffff_ffff;
 /// The largest list of attributes that NTFS allows.
 const LONGEST_LIST: u64 = 256 << 10;
+/// Four million files. A larger table takes too long to read at every start, if it is real at all.
+const LARGEST_TABLE: u64 = 4 << 30;
 
 /// Part of the drive, in bytes: where it starts and how long it is.
 pub type Run = (u64, u64);
@@ -185,7 +187,7 @@ impl<'a> Volume<'a> {
         }
         // Without the space kept for the files to come.
         let mut left = size.checked_next_multiple_of(self.cluster)?;
-        if size == 0 || total(&runs) < left {
+        if size == 0 || size > LARGEST_TABLE || total(&runs) < left {
             return None;
         }
         runs.retain_mut(|r| {
