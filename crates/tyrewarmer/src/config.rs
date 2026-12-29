@@ -33,6 +33,8 @@ pub enum Request {
     /// With `force`, even if programs are using the drive.
     Detach { letter: String, force: bool },
     DetachAll { force: bool },
+    /// Compares all the copies with the hard drives.
+    Check,
     Status,
 }
 

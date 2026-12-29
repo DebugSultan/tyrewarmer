@@ -18,7 +18,7 @@ mod cli {
     use std::{io, time::Duration};
     use tyrewarmer::{
         config::{Answer, DiskStatus, Request},
-        sizing::{human, parse, recommended},
+        sizing::{advice, human, parse},
         win::{
             drive::{letters, Drive},
             error, install, pipe,
@@ -31,6 +31,7 @@ mod cli {
   tyrewarmer attach <E:> <C:> [size]         speed up E: with an SSD that has a volume C:
                                              size like 64G; without it, the recommended one
   tyrewarmer status                          what is attached, and how it is going
+  tyrewarmer check                           compare every copy with the hard drive (minutes)
   tyrewarmer detach <E:> [--force]           back to the drive alone; nothing is lost
   tyrewarmer uninstall [--force]             detach everything and remove TyreWarmer
 
@@ -49,6 +50,7 @@ Run it from a terminal opened as administrator.";
             ["attach", hdd, ssd, size] => attach(hdd, ssd, Some(parse(size).ok_or_else(|| error(format!("{size} is not a size: write for example 64G")))?)),
             ["detach", letter] => ask(&Request::Detach { letter: letter.into(), force }),
             ["status"] => ask(&Request::Status),
+            ["check"] => ask(&Request::Check),
             ["uninstall"] => {
                 if !install::installed() {
                     return Err(error("TyreWarmer is not installed"));
@@ -116,7 +118,8 @@ Run it from a terminal opened as administrator.";
             print!("{:<10} {:<10} {:>9}  {}", letters(d.number), kind, human(d.size), d.model);
             println!("{}", if d.offline { "  (offline)" } else { "" });
             if d.rotates != Some(false) && !d.offline {
-                println!("{:22}recommended cache: {}", "", human(recommended(d.size)));
+                let a = advice(d.size);
+                println!("{:22}cache: {} GB is best, at least {} GB, more than {} GB is wasted", "", a.best, a.least, a.most);
             }
         }
     }

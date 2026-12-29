@@ -672,6 +672,48 @@ impl Cache {
         }
     }
 
+    /// Compares every copy with the drive, while it is being used. Returns how many were compared
+    /// and how many were different, which should never happen; those are dropped.
+    pub fn check(&self) -> io::Result<(usize, usize)> {
+        const RUN: usize = 16;
+        let (mut compared, mut different) = (0, 0);
+        let lines = self.state().index.lines();
+        let mut left = &lines[..];
+        while let Some(first) = left.first() {
+            let n = left.iter().take(RUN).enumerate().take_while(|(i, l)| **l == first + *i as u32).count();
+            let (run, rest) = left.split_at(n);
+            left = rest;
+            let held: Vec<Option<crate::index::Hit>> = {
+                let mut st = self.state();
+                run.iter().map(|l| st.index.peek(*l)).collect()
+            };
+            let size = self.line as usize;
+            let mut real = Buf::new(run.iter().map(|l| self.line_len(*l)).sum());
+            let mut copies = Buf::new(n * size);
+            let mut parts: Vec<(u64, &mut [u8])> = held.iter().zip(copies.chunks_mut(size)).filter_map(|(h, b)| Some((self.slot_at(h.as_ref()?.slot), b))).collect();
+            let read = self.ssd.read_many(&mut parts).and_then(|()| self.hdd.read(u64::from(*first) * self.line, &mut real));
+            let mut st = self.state();
+            for (i, (line, hit)) in run.iter().zip(&held).enumerate() {
+                let Some(h) = hit else { continue };
+                // If it was written meanwhile, the copy was already given up.
+                if read.is_ok() && st.index.holds(*line, h.slot) {
+                    let real = &real[i * size..][..self.line_len(*line)];
+                    compared += 1;
+                    if real != &copies[i * size..][..real.len()] {
+                        // One that was not verified yet could be damaged: it would be noticed.
+                        let silent = h.verified || self.sum(*line, &copies[i * size..][..size]) == h.sum;
+                        different += usize::from(silent);
+                        st.index.remove(*line);
+                    }
+                }
+                st.index.unpin(h.slot);
+            }
+            drop(st);
+            read?;
+        }
+        Ok((compared, different))
+    }
+
     /// Waits until everything queued is on the SSD.
     pub fn settle(&self) {
         let mut st = self.state();

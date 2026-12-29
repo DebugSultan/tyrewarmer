@@ -516,6 +516,35 @@ fn a_bad_sector_does_not_spread() {
 }
 
 #[test]
+fn a_check_finds_copies_that_differ() {
+    let mut rng = Rng(10);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    let (compared, different) = m.cache.check().unwrap();
+    assert_eq!((compared, different), ((HDD - PART) / 65536, 0));
+    // Behind its back.
+    m.hdd.inner.lock().unwrap().now[25 * MB] ^= 1;
+    assert_eq!(m.cache.check().unwrap(), (compared, 1));
+    assert_eq!(m.cache.check().unwrap(), (compared - 1, 0));
+    // Together with writes there must be no false alarm.
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut rng = Rng(11);
+            while !over.load(SeqCst) {
+                let data = rng.next().to_le_bytes().repeat(1024);
+                m.cache.write((10 * MB + rng.below(1000) * 8192) as u64, &data).unwrap();
+            }
+        });
+        for _ in 0..10 {
+            assert_eq!(m.cache.check().unwrap().1, 0);
+        }
+        over.store(true, SeqCst);
+    });
+    drop(m.close());
+}
+
+#[test]
 fn a_long_copy_does_not_starve_the_others() {
     let mut rng = Rng(9);
     let m = Machine::boot(drive(&mut rng), vec![0; 8 * MB], i64::MAX).unwrap();

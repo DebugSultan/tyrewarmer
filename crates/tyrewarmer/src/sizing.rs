@@ -6,7 +6,7 @@ const GB: u64 = 1 << 30;
 pub struct Advice {
     /// Below this, one game does not even fit and the cache only wears the SSD out.
     pub least: u64,
-    /// Beyond this, twice the SSD gives less than five points more of data read from it.
+    /// Beyond this, twice the SSD adds about two points or less to the share of data read from it.
     pub best: u64,
     /// Beyond this, more SSD gives nothing.
     pub most: u64,

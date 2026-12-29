@@ -2,7 +2,7 @@
 
 use super::{
     drive::{self, Drive, Raw, Volume},
-    error, initiator, pipe, secure,
+    error, initiator, pipe, port, secure,
 };
 use crate::{
     cache::{Cache, Start},
@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{
     fs, io,
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
@@ -90,7 +90,7 @@ impl Served {
         });
         let name = target_name(entry);
         let unit = Unit { disk: Box::new(Shared(cache.clone())), product: d.model.clone(), serial: entry.id.clone() };
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, entry.port))?;
+        let listener = port::listen_on(entry.port)?;
         let addr = listener.local_addr()?;
         let target = Target::new(name.clone(), unit, secure::is_initiator);
         let server = {
@@ -270,6 +270,7 @@ impl Service {
             Request::Attach { letter, cache, size } => self.attach(&letter, &cache, size),
             Request::Detach { letter, force } => self.detach(Some(&letter), force),
             Request::DetachAll { force } => self.detach(None, force),
+            Request::Check => self.check_copies(),
         };
         match done {
             Ok(m) => Answer::Done(m),
@@ -305,10 +306,11 @@ impl Service {
         }
         let (path, size) = place_cache(number, d.size, cache, size)?.for_drive(&d.id);
         secure::create_cache_file(&path, size)?;
-        let port = (FIRST_PORT..).find(|p| slots.iter().all(|s| s.entry.port != *p) && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok()).ok_or_else(|| error("no free port"))?;
+        let port = port::reserve(FIRST_PORT).inspect_err(|_| drop(fs::remove_file(&path)))?;
         let entry = Entry { id: d.id, size: d.size, model: d.model, number, letters: drive::letters(number), cache: path.display().to_string(), port };
         let undo = |e: io::Error| {
             let _ = fs::remove_file(&path);
+            port::release(port);
             e
         };
         // Written before touching the drive: if the power goes now, the next start takes over.
@@ -325,7 +327,24 @@ impl Service {
                 return Err(undo(e));
             }
         }
-        Ok(format!("{} now uses {} of {} as a cache", entry.letters, human(size), cache))
+        let least = sizing::advice(entry.size).least;
+        let small = if size < least << 30 { format!("\nThat is little for this drive: with less than {least} GB, what one game reads may not fit") } else { String::new() };
+        Ok(format!("{} now uses {} of {} as a cache{small}", entry.letters, human(size), cache))
+    }
+
+    fn check_copies(&self) -> io::Result<String> {
+        // Without keeping the slots busy: it takes minutes.
+        let caches: Vec<_> = self.slots.lock().unwrap().iter().filter_map(|s| Some((s.letters(), s.served.as_ref()?.cache.clone()))).collect();
+        let mut out = Vec::new();
+        for (letters, cache) in caches {
+            let (compared, different) = cache.check()?;
+            log(format!("{letters} {compared} copies compared with the drive, {different} different"));
+            if different > 0 {
+                return Err(error(format!("{letters} {different} copies of {compared} were different from the hard drive. They were dropped, but this should never happen: stop using TyreWarmer and report it")));
+            }
+            out.push(format!("{letters} all the {compared} copies are identical to the hard drive"));
+        }
+        Ok(if out.is_empty() { "nothing is being served".into() } else { out.join("\n") })
     }
 
     fn detach(&self, letter: Option<&str>, force: bool) -> io::Result<String> {
@@ -345,6 +364,7 @@ impl Service {
             } else if let Some(d) = Drive::find(&s.entry) {
                 Drive::set_offline(d.number, false, true)?;
             }
+            port::release(s.entry.port);
             let _ = fs::remove_file(&s.entry.cache);
             if let Some(folder) = Path::new(&s.entry.cache).parent() {
                 let _ = fs::remove_dir(folder); // only if empty

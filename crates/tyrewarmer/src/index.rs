@@ -99,6 +99,25 @@ impl Index {
         Some(Hit { slot, sum: s.sum, verified: s.verified })
     }
 
+    /// As [`Index::lookup`], but it does not count as a use.
+    pub fn peek(&mut self, line: u32) -> Option<Hit> {
+        let slot = *self.by_line.get(&line)?;
+        let s = &mut self.slots[slot as usize];
+        s.pins += 1;
+        Some(Hit { slot, sum: s.sum, verified: s.verified })
+    }
+
+    pub fn holds(&self, line: u32, slot: u32) -> bool {
+        self.by_line.get(&line) == Some(&slot)
+    }
+
+    /// The lines that have a copy, in order.
+    pub fn lines(&self) -> Vec<u32> {
+        let mut all: Vec<u32> = self.by_line.keys().copied().collect();
+        all.sort_unstable();
+        all
+    }
+
     pub fn unpin(&mut self, slot: u32) {
         let s = &mut self.slots[slot as usize];
         s.pins -= 1;
