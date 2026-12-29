@@ -50,6 +50,8 @@ struct Sim {
     inner: Mutex<Inner>,
     power: Arc<Power>,
     fail: AtomicBool,
+    /// Requests received while failing: on a real drive each one can take seconds.
+    refused: AtomicU32,
     /// Sector that cannot be read.
     bad: AtomicU32,
     /// Whether requests take a random time, so that they overlap in every possible way.
@@ -63,7 +65,7 @@ struct Inner {
 
 impl Sim {
     fn new(data: Vec<u8>, power: &Arc<Power>) -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(Inner { safe: data.clone(), now: data, pending: vec![] }), power: power.clone(), fail: false.into(), bad: u32::MAX.into(), slow: false.into() })
+        Arc::new(Self { inner: Mutex::new(Inner { safe: data.clone(), now: data, pending: vec![] }), power: power.clone(), fail: false.into(), refused: 0.into(), bad: u32::MAX.into(), slow: false.into() })
     }
     /// What is left after the power went.
     fn after_crash(&self, rng: &mut Rng) -> Vec<u8> {
@@ -102,6 +104,7 @@ impl Disk for Sim {
         self.power.use_one()?;
         let bad = u64::from(self.bad.load(SeqCst)) * 512;
         if self.fail.load(SeqCst) || (offset <= bad && bad < offset + buf.len() as u64) {
+            self.refused.fetch_add(1, SeqCst);
             return Err(io::ErrorKind::Other.into());
         }
         assert!(offset.is_multiple_of(512) && buf.len().is_multiple_of(512));
@@ -113,6 +116,7 @@ impl Disk for Sim {
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
         self.power.use_one()?;
         if self.fail.load(SeqCst) {
+            self.refused.fetch_add(1, SeqCst);
             return Err(io::ErrorKind::Other.into());
         }
         assert!(offset.is_multiple_of(512) && data.len().is_multiple_of(512));
@@ -128,6 +132,7 @@ impl Disk for Sim {
     fn flush(&self) -> io::Result<()> {
         self.power.use_one()?;
         if self.fail.load(SeqCst) {
+            self.refused.fetch_add(1, SeqCst);
             return Err(io::ErrorKind::Other.into());
         }
         let i = &mut *self.inner.lock().unwrap();
@@ -168,13 +173,20 @@ const LOG: u64 = (PART + 2 * MB) as u64;
 
 /// What is written on the system disk.
 #[derive(Default)]
-struct Note(Arc<AtomicBool>);
+struct Note {
+    failed: Arc<AtomicBool>,
+    /// The system disk cannot be written.
+    refuse: Arc<AtomicBool>,
+}
 impl Memory for Note {
     fn failed(&self) -> bool {
-        self.0.load(SeqCst)
+        self.failed.load(SeqCst)
     }
     fn set_failed(&self, failed: bool) -> io::Result<()> {
-        self.0.store(failed, SeqCst);
+        if self.refuse.load(SeqCst) {
+            return Err(io::ErrorKind::Other.into());
+        }
+        self.failed.store(failed, SeqCst);
         Ok(())
     }
 }
@@ -185,6 +197,7 @@ struct Machine {
     cache: Arc<Cache>,
     start: Start,
     distrust: Arc<AtomicBool>,
+    refuse: Arc<AtomicBool>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -197,9 +210,10 @@ impl Machine {
         let power = Arc::new(Power(i64::MAX.into()));
         let (hdd, ssd) = (Sim::new(hdd, &power), Sim::new(ssd, &power));
         power.0.store(requests, SeqCst);
-        let (cache, start) = Cache::open(hdd.clone(), ssd.clone(), "S1", Box::new(Note(distrust.clone())))?;
+        let refuse = Arc::<AtomicBool>::default();
+        let (cache, start) = Cache::open(hdd.clone(), ssd.clone(), "S1", Box::new(Note { failed: distrust.clone(), refuse: refuse.clone() }))?;
         let workers = cache.start_workers();
-        Ok(Self { hdd, ssd, cache, start, distrust, workers })
+        Ok(Self { hdd, ssd, cache, start, distrust, refuse, workers })
     }
     fn close(self) -> (Vec<u8>, Vec<u8>) {
         self.cache.close().unwrap();
@@ -606,4 +620,42 @@ fn a_ssd_that_comes_back_after_a_power_failure_is_not_trusted() {
         m.compare("SSD back after a power failure");
         drop(m.close());
     }
+}
+
+#[test]
+fn a_dead_ssd_is_left_alone() {
+    let mut rng = Rng(13);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.ssd.fail.store(true, SeqCst);
+    m.cache.write(22 * MB as u64, &[1; 65536]).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let before = m.ssd.refused.load(SeqCst);
+    for i in 0..50 {
+        m.cache.write((22 * MB + i * 65536) as u64, &[2; 65536]).unwrap();
+    }
+    m.compare("dead SSD");
+    assert_eq!(m.ssd.refused.load(SeqCst), before);
+    drop(m.close());
+}
+
+#[test]
+fn a_write_fails_if_old_copies_could_come_back() {
+    let mut rng = Rng(14);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.ssd.fail.store(true, SeqCst);
+    m.refuse.store(true, SeqCst);
+    assert!(m.cache.write(22 * MB as u64, &[1; 65536]).is_err());
+    assert!(m.cache.write(23 * MB as u64, &[1; 65536]).is_err());
+    m.refuse.store(false, SeqCst);
+    for i in 0..20 {
+        m.cache.write((22 * MB + i * 65536) as u64, &[2; 65536]).unwrap();
+    }
+    m.hdd.flush().unwrap();
+    let distrust = m.distrust.clone();
+    let (hdd, ssd) = m.crash(&mut rng);
+    let m = Machine::boot_with(hdd, ssd, i64::MAX, distrust).unwrap();
+    m.compare("failure noted late");
+    drop(m.close());
 }

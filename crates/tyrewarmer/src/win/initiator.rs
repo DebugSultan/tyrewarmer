@@ -2,6 +2,7 @@
 
 use super::{error, text, wide};
 use std::{
+    sync::atomic::{AtomicUsize, Ordering::SeqCst},
     io, mem,
     time::{Duration, Instant},
 };
@@ -31,11 +32,25 @@ fn portal(port: u16) -> ISCSI_TARGET_PORTALW {
     p
 }
 
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether no call is still running, not even one that was given up.
+pub fn idle() -> bool {
+    RUNNING.load(SeqCst) == 0
+}
+
 /// Calls into the initiator can block for as long as it is busy with something else, such as a
 /// login that a process that no longer exists had asked for. The drive must not wait with them.
+///
+/// Those that were given up may still finish later, a login among them: see [`idle`].
 fn limited<T: Send + 'static>(call: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
     let (done, result) = crossbeam_channel::bounded(1);
-    std::thread::spawn(move || done.send(call()));
+    RUNNING.fetch_add(1, SeqCst);
+    std::thread::spawn(move || {
+        let r = call();
+        RUNNING.fetch_sub(1, SeqCst);
+        done.send(r)
+    });
     result.recv_timeout(PATIENCE).unwrap_or_else(|_| Err(error("the iSCSI initiator of Windows does not answer")))
 }
 

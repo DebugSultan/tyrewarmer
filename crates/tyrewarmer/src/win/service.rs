@@ -16,12 +16,17 @@ use std::{
     fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc, Condvar, Mutex,
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 const FIRST_PORT: u16 = 32600;
+/// After this long a login that nobody waits for any more has ended.
+const LOGIN_ENDS: Duration = Duration::from_secs(120);
 /// How long to wait for the programs that look at the disk while it goes away.
 const PATIENT: Duration = Duration::from_secs(30);
 /// Left free on the volume of the copies, so that Windows and programs do not suffer.
@@ -82,7 +87,7 @@ impl Served {
         let begin = Instant::now();
         let hdd = Arc::new(Raw::drive(d)?);
         let ssd = Raw::file(Path::new(&entry.cache)).map_err(|e| error(format!("cannot open {}: {e}", entry.cache)))?;
-        let (cache, start) = Cache::open(hdd.clone(), Arc::new(ssd), &entry.id, Box::new(FailureNote(data_folder().join(format!("{}.failed", entry.id)))))?;
+        let (cache, start) = Cache::open(hdd.clone(), Arc::new(ssd), &entry.id, Box::new(FailureNote { path: data_folder().join(format!("{}.failed", entry.id)), told: AtomicBool::new(false) }))?;
         log(match start {
             Start::New => format!("{}: new cache", entry.model),
             Start::Kept { lines, clean } => format!("{}: {lines} copies kept{}", entry.model, if clean { "" } else { ", after an interruption" }),
@@ -156,18 +161,23 @@ impl Served {
 }
 
 /// A file that exists if the SSD failed.
-struct FailureNote(PathBuf);
+struct FailureNote {
+    path: PathBuf,
+    told: AtomicBool,
+}
 impl Memory for FailureNote {
     fn failed(&self) -> bool {
         // If in doubt, it did.
-        self.0.try_exists().unwrap_or(true)
+        self.path.try_exists().unwrap_or(true)
     }
     fn set_failed(&self, failed: bool) -> io::Result<()> {
         if failed {
-            log(format!("the SSD failed, the hard drive goes on alone ({})", self.0.display()));
-            fs::File::create(&self.0)?.sync_all()
+            if !self.told.swap(true, SeqCst) {
+                log(format!("the SSD failed, the hard drive goes on alone ({})", self.path.display()));
+            }
+            fs::File::create(&self.path)?.sync_all()
         } else {
-            fs::remove_file(&self.0)
+            fs::remove_file(&self.path)
         }
     }
 }
@@ -188,6 +198,16 @@ impl Disk for Shared {
     }
 }
 
+/// When the program is removed. A port that Windows may still connect to stays reserved, which
+/// harms nobody.
+pub fn release_all_ports() {
+    for (target, port) in config::load(&Service::config_path()).map(|c| c.leftover).unwrap_or_default() {
+        if matches!(initiator::session(&target), Ok(None)) {
+            port::release(port);
+        }
+    }
+}
+
 struct Slot {
     entry: Entry,
     served: Option<Served>,
@@ -197,6 +217,7 @@ struct Slot {
 pub struct Service {
     slots: Mutex<Vec<Slot>>,
     leftover: Mutex<Vec<(String, u16)>>,
+    since: Instant,
     /// How things were the last time nobody was working on the slots.
     seen: Mutex<Vec<DiskStatus>>,
     stopping: Mutex<bool>,
@@ -208,7 +229,7 @@ impl Service {
         secure::folder(&data_folder(), secure::READABLE)?;
         let config = config::load(&Self::config_path())?;
         let slots = config.disks.into_iter().map(|entry| Slot { entry, served: None, problem: "starting".into() }).collect();
-        Ok(Arc::new(Self { slots: Mutex::new(slots), leftover: Mutex::new(config.leftover), seen: Mutex::default(), stopping: Mutex::new(false), wake: Condvar::new() }))
+        Ok(Arc::new(Self { slots: Mutex::new(slots), leftover: Mutex::new(config.leftover), since: Instant::now(), seen: Mutex::default(), stopping: Mutex::new(false), wake: Condvar::new() }))
     }
 
     fn config_path() -> PathBuf {
@@ -220,14 +241,26 @@ impl Service {
     }
 
     /// Gives back the ports Windows will not connect to any more. The others are kept.
-    fn release_ports(&self) {
-        self.leftover.lock().unwrap().retain(|(target, port)| {
-            let gone = matches!(initiator::session(target), Ok(None));
+    fn release_ports(&self, slots: &[Slot]) {
+        let mut leftover = self.leftover.lock().unwrap();
+        // A login may still be under way: one of ours, or of the service before it was killed.
+        if leftover.is_empty() || self.since.elapsed() < LOGIN_ENDS || !initiator::idle() {
+            return;
+        }
+        let before = leftover.len();
+        leftover.retain(|(target, port)| {
+            let used = slots.iter().any(|s| s.entry.port == *port);
+            let gone = !used && matches!(initiator::session(target), Ok(None));
             if gone {
                 port::release(*port);
             }
             !gone
         });
+        let changed = leftover.len() != before;
+        drop(leftover);
+        if changed {
+            let _ = self.save(slots).inspect_err(|e| log(format!("cannot save the configuration: {e}")));
+        }
     }
 
     /// Serves until [`Service::stop`], then gives everything back in order.
@@ -239,7 +272,6 @@ impl Service {
                 log(format!("commands are not available: {e}"));
             }
         });
-        self.release_ports();
         let mut stopping = self.stopping.lock().unwrap();
         while !*stopping {
             drop(stopping);
@@ -263,7 +295,9 @@ impl Service {
 
     /// Starts what is not served yet, and notices the drives that went away.
     fn check(&self) {
-        for s in self.slots.lock().unwrap().iter_mut() {
+        let mut slots = self.slots.lock().unwrap();
+        self.release_ports(&slots);
+        for s in slots.iter_mut() {
             if s.served.as_ref().is_some_and(|x| !x.hdd.present()) {
                 let served = s.served.take().unwrap();
                 log(format!("{}: disconnected", s.entry.model));
@@ -341,8 +375,6 @@ impl Service {
         let entry = Entry { id: d.id, size: d.size, model: d.model, number, letters: drive::letters(number), cache: path.display().to_string(), port };
         let undo = |e: io::Error| {
             let _ = fs::remove_file(&path);
-            self.leftover.lock().unwrap().push((target_name(&entry), port));
-            self.release_ports();
             e
         };
         // Written before touching the drive: if the power goes now, the next start takes over.
@@ -352,6 +384,7 @@ impl Service {
             Ok(served) => slots.last_mut().unwrap().served = Some(served),
             Err(e) => {
                 slots.pop();
+                self.leftover.lock().unwrap().push((target_name(&entry), port));
                 let _ = self.save(&slots);
                 if let Some(d) = Drive::find(&entry) {
                     let _ = Drive::set_offline(d.number, false, true);
@@ -405,7 +438,6 @@ impl Service {
             }
             log(format!("{}: detached", s.entry.model));
             slots.remove(i);
-            self.release_ports();
             self.save(&slots)?;
             done.push(letters);
         }

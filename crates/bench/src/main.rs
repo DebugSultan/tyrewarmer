@@ -58,9 +58,7 @@ fn generate(dir: &Path, cars: u32, tracks: u32, big_mb: u64) {
     for e in &files {
         let path = dir.join(&e.path);
         total += e.size;
-        if fs::metadata(&path).is_ok_and(|m| m.len() == e.size) {
-            continue;
-        }
+        // Even if it is there already: after a crash the length can be right and the content not.
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut f = File::create(&path).unwrap();
         let (s, mut off) = (seed(&e.path), 0);

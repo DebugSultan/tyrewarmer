@@ -112,6 +112,7 @@ pub fn uninstall() -> io::Result<()> {
     let s = manager.open_service(NAME, ServiceAccess::ALL_ACCESS).map_err(other)?;
     stop(&s)?;
     s.delete().map_err(other)?;
+    service::release_all_ports();
     let _ = fs::remove_dir_all(service::data_folder());
     if std::env::current_exe()? != program() {
         let _ = fs::remove_dir_all(program().parent().unwrap());

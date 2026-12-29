@@ -94,10 +94,9 @@ pub struct Cache {
     /// Set when the SSD fails: from then on only the hard drive is used.
     broken: AtomicBool,
     memory: Box<dyn Memory>,
-    /// Held while the failure is being written down: until then no write may go on.
-    failing: Mutex<()>,
-    /// Set once the SSD, after failing, has accepted that its content is void.
-    voided: AtomicBool,
+    /// Held while the failure is being written down: until then no write may go on. True once
+    /// that is done, in one place or the other.
+    failing: Mutex<bool>,
     stats: Counters,
 }
 
@@ -333,8 +332,7 @@ impl Cache {
             witness: Mutex::new(witness),
             broken: AtomicBool::new(false),
             memory,
-            failing: Mutex::new(()),
-            voided: AtomicBool::new(false),
+            failing: Mutex::new(false),
             stats: Counters::default(),
             id,
             line: l.line,
@@ -375,26 +373,39 @@ impl Cache {
 
     /// The SSD failed. Its copies can no longer be kept right, so they are not used any more.
     fn fail(&self) {
-        let _failing = self.failing.lock().unwrap();
-        if self.broken.swap(true, SeqCst) {
-            return;
-        }
-        // If this fails too, the system disk is gone and so is everything else.
-        let _ = self.memory.set_failed(true);
         {
-            let mut st = self.state();
-            st.index.retain(|_| false);
-            st.fetches.clear();
+            let mut noted = self.failing.lock().unwrap();
+            if self.broken.swap(true, SeqCst) {
+                return;
+            }
+            *noted = self.note_failure();
         }
-        self.void();
+        let mut st = self.state();
+        st.index.retain(|_| false);
+        st.fetches.clear();
     }
 
-    /// If the fault is only a passing one, the copies must not come back at the next start. Tried
-    /// again until it works, because from now on they grow old.
-    fn void(&self) {
-        if !self.working() && !self.voided.load(Relaxed) && self.ssd.write(0, &Buf::new(PAGE)).and_then(|()| self.ssd.flush()).is_ok() {
-            self.voided.store(true, Relaxed);
+    /// If the fault is only a passing one, the copies must not come back at the next start, because
+    /// from now on they grow old. The SSD itself is the second choice: when it is dying every
+    /// request can take seconds.
+    fn note_failure(&self) -> bool {
+        self.memory.set_failed(true).is_ok() || self.void().is_ok()
+    }
+
+    /// Makes the content of the SSD worth nothing.
+    fn void(&self) -> io::Result<()> {
+        self.ssd.write(0, &Buf::new(PAGE))?;
+        self.ssd.flush()
+    }
+
+    /// Whether the drive may be written: with the SSD at work, or with its failure noted.
+    fn safe(&self) -> bool {
+        if self.working() {
+            return true;
         }
+        let mut noted = self.failing.lock().unwrap();
+        *noted = *noted || self.note_failure();
+        *noted
     }
 
     /// Starts the threads the cache needs. They end after [`Cache::close`].
@@ -820,11 +831,6 @@ impl Cache {
                 self.ssd.flush()?;
             }
         }
-        drop(witness);
-        if !self.working() {
-            // Perhaps nothing on the SSD tells of this write: it must be known that it failed.
-            drop(self.failing.lock().unwrap());
-        }
         Ok(())
     }
 
@@ -841,6 +847,7 @@ impl Cache {
     /// few seconds.
     pub fn maintain(&self, quiet: Duration) -> io::Result<()> {
         if !self.working() {
+            self.safe();
             return Ok(());
         }
         let done = self.try_maintain(quiet);
@@ -880,7 +887,10 @@ impl Cache {
         self.read_ready.notify_all();
         self.hdd.flush()?;
         if !self.working() {
-            self.void();
+            self.safe();
+            // Both, if possible: the note could get lost, for example if the system disk is
+            // brought back to how it was.
+            let _ = self.void();
             return Ok(());
         }
         // Take the layout of the drive as it is now, for partitions created in the meantime.
@@ -1049,7 +1059,11 @@ impl Disk for Cache {
         if self.begin_write(offset, data).is_err() {
             self.fail();
         }
-        self.void();
+        if !self.safe() {
+            // Perhaps nothing tells of this write: after a restart an old copy could be taken for good.
+            self.end_write(offset, data.len() as u64);
+            return Err(io::Error::other("neither the SSD nor the system disk can be written"));
+        }
         let end = offset + data.len() as u64;
         let (first, last) = ((offset / self.line) as u32, ((end - 1) / self.line) as u32);
         // The old content of the lines written only in part, if there is a copy to keep up to date.
