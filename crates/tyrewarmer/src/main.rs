@@ -109,14 +109,13 @@ Run it from a terminal opened as administrator.";
         }
         for d in list {
             let kind = match d.rotates {
-                _ if d.ours => "TyreWarmer",
                 Some(true) => "hard drive",
                 Some(false) => "SSD",
                 None => "unknown",
             };
             print!("{:<10} {:<10} {:>9}  {}", letters(d.number), kind, human(d.size), d.model);
             println!("{}", if d.offline { "  (offline)" } else { "" });
-            if d.rotates != Some(false) && !d.ours && !d.offline {
+            if d.rotates != Some(false) && !d.offline {
                 println!("{:22}recommended cache: {}", "", human(recommended(d.size)));
             }
         }

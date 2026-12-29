@@ -47,8 +47,11 @@ const MAX_WAITING: u64 = 256 << 20;
 const QUIET: Duration = Duration::from_secs(20);
 
 const FILLERS: usize = 4;
-/// Threads that read from the drive: with a second batch ready, it never waits for us in between.
-const READERS: usize = 2;
+/// Threads that read from the drive, so that it can choose the shortest way between distant places.
+const READERS: usize = 4;
+/// What is closer than this to a batch being read waits for it to end: the two would be cut in
+/// pieces and mixed, and the drive would jump back and forth.
+const CLOSE: u64 = 4 << 20;
 /// Sequential reading that is recognised at the same time.
 const STREAMS: usize = 16;
 /// How far from the expected place a request can be: the system sends them slightly out of order.
@@ -99,8 +102,8 @@ struct State {
     requests: u64,
     /// Where the heads of the drive should be, as a line.
     head: u32,
-    /// Batches being read.
-    reading: usize,
+    /// Batches being read, as first and last line.
+    reading: Vec<(u32, u32)>,
     /// Bytes to be read ahead, waiting or being read.
     ahead_bytes: u64,
     streams: [Stream; STREAMS],
@@ -301,7 +304,7 @@ impl Cache {
         let regions = (0..MARKS as u32 * 8).filter(|r| marks[*r as usize / 8] >> (r % 8) & 1 == 1);
         let regions = regions.map(|r| (r, Region { active: 0, last: Instant::now() })).collect();
         let cache = Arc::new(Self {
-            state: Mutex::new(State { index, fetches: FxHashMap::default(), writers: FxHashMap::default(), queue: Default::default(), waiting: 0, filling: 0, pending: BTreeMap::new(), requests: 0, head: 0, reading: 0, ahead_bytes: 0, streams: Default::default(), closing: false }),
+            state: Mutex::new(State { index, fetches: FxHashMap::default(), writers: FxHashMap::default(), queue: Default::default(), waiting: 0, filling: 0, pending: BTreeMap::new(), requests: 0, head: 0, reading: Vec::new(), ahead_bytes: 0, streams: Default::default(), closing: false }),
             fill_ready: Condvar::new(),
             read_ready: Condvar::new(),
             filled: Condvar::new(),
@@ -535,6 +538,11 @@ impl Cache {
                 st = self.read_ready.wait(st).unwrap();
                 continue;
             };
+            let close = (CLOSE / self.line) as u32;
+            if st.reading.iter().any(|(a, b)| key.0 + close > *a && key.0 < b + close) {
+                st = self.read_ready.wait(st).unwrap();
+                continue;
+            }
             // With what follows it on the drive, urgent or not.
             let (mut batch, mut end, mut next) = (Vec::new(), key.0, Some(key));
             while let Some(p) = next.and_then(|k| st.pending.remove(&k)) {
@@ -543,11 +551,13 @@ impl Cache {
                 next = if u64::from(end - key.0) * self.line < CHUNK { st.pending.range((end, 0)..=(end, u64::MAX)).next().map(|(k, _)| *k) } else { None };
             }
             st.head = end;
-            st.reading += 1;
+            st.reading.push((key.0, end));
             drop(st);
             self.fetch(&batch);
             st = self.state();
-            st.reading -= 1;
+            st.reading.retain(|b| *b != (key.0, end));
+            // One for whoever was too close, one for us.
+            self.read_ready.notify_all();
             st.ahead_bytes -= batch.iter().filter(|p| p.ahead).map(|p| u64::from(p.lines) * self.line).sum::<u64>();
             self.filled.notify_all();
         }
@@ -665,7 +675,7 @@ impl Cache {
     /// Waits until everything queued is on the SSD.
     pub fn settle(&self) {
         let mut st = self.state();
-        while !st.queue.is_empty() || st.filling > 0 || !st.pending.is_empty() || st.reading > 0 {
+        while !st.queue.is_empty() || st.filling > 0 || !st.pending.is_empty() || !st.reading.is_empty() {
             st = self.filled.wait(st).unwrap();
         }
     }

@@ -1,7 +1,7 @@
 //! Physical drives and the volumes on them.
 
-use super::{error, text, wide};
-use crate::{buf::Buf, disk};
+use super::{error, initiator, text, wide};
+use crate::{buf::Buf, config::Entry, disk};
 use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
@@ -121,13 +121,17 @@ impl Drive {
         Ok(Self { number, id, ours: vendor == "TyreWarm", model: format!("{vendor} {product}").trim().to_string(), size: le(&length, 0, 8), sector, rotates, iscsi: bus == BusTypeiScsi.0 as u64, offline })
     }
 
+    /// The drives of this computer, without those we serve.
     pub fn list() -> Vec<Self> {
-        (0..64).filter_map(|n| Self::get(n).ok()).collect()
+        let served = initiator::drives();
+        (0..64).filter(|n| !served.contains(n)).filter_map(|n| Self::get(n).ok()).filter(|d| !d.ours).collect()
     }
 
-    /// The original drive with this identity, never the one we serve.
-    pub fn find(id: &str, size: u64) -> Option<Self> {
-        Self::list().into_iter().find(|d| d.id == id && d.size == size && !d.ours)
+    /// The original drive with this identity, never the one we serve. It usually keeps the number
+    /// it had: looking there first makes a restart immediate.
+    pub fn find(e: &Entry) -> Option<Self> {
+        let is_it = |d: &Self| d.id == e.id && d.size == e.size && !d.ours;
+        Self::get(e.number).ok().filter(is_it).or_else(|| Self::list().into_iter().find(is_it))
     }
 
     /// Hides the drive from the system, or gives it back. Kept across restarts if `persist`.

@@ -5,12 +5,13 @@ use std::{
     ffi::{OsStr, OsString},
     fs, io,
     path::PathBuf,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use windows_service::{
     define_windows_service,
     service::*,
-    service_control_handler::{self, ServiceControlHandlerResult},
+    service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
@@ -145,10 +146,19 @@ fn service_main(_: Vec<OsString>) {
 
 fn run() -> io::Result<()> {
     let service = service::Service::new()?;
-    let handle = {
-        let service = service.clone();
+    let handle = Arc::new(OnceLock::new());
+    let report = {
+        let handle = handle.clone();
+        move |current_state, controls_accepted, wait_hint| {
+            let Some(handle): Option<&ServiceStatusHandle> = handle.get() else { return };
+            let _ = handle.set_service_status(ServiceStatus { service_type: ServiceType::OWN_PROCESS, current_state, controls_accepted, exit_code: ServiceExitCode::Win32(0), checkpoint: 0, wait_hint, process_id: None });
+        }
+    };
+    let registered = {
+        let (service, report) = (service.clone(), report.clone());
         service_control_handler::register(NAME, move |c| match c {
             ServiceControl::Stop | ServiceControl::Preshutdown => {
+                report(ServiceState::StopPending, ServiceControlAccept::empty(), PATIENCE);
                 service.stop();
                 ServiceControlHandlerResult::NoError
             }
@@ -157,9 +167,7 @@ fn run() -> io::Result<()> {
         })
         .map_err(other)?
     };
-    let report = |state, accept, hint| {
-        let _ = handle.set_service_status(ServiceStatus { service_type: ServiceType::OWN_PROCESS, current_state: state, controls_accepted: accept, exit_code: ServiceExitCode::Win32(0), checkpoint: 0, wait_hint: hint, process_id: None });
-    };
+    let _ = handle.set(registered);
     report(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN, Duration::ZERO);
     log("started");
     service.run();

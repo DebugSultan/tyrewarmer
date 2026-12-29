@@ -22,6 +22,8 @@ use std::{
 };
 
 const FIRST_PORT: u16 = 32600;
+/// How long to wait for the programs that look at the disk while it goes away.
+const PATIENT: Duration = Duration::from_secs(30);
 /// Left free on the volume of the copies, so that Windows and programs do not suffer.
 const SPARE: u64 = 10 << 30;
 const MIN_CACHE: u64 = 1 << 30;
@@ -61,7 +63,7 @@ fn target_name(e: &Entry) -> String {
 
 impl Served {
     fn start(entry: &Entry) -> io::Result<Self> {
-        let d = Drive::find(&entry.id, entry.size).ok_or_else(|| error("the hard drive is not connected"))?;
+        let d = Drive::find(entry).ok_or_else(|| error("the hard drive is not connected"))?;
         if !d.offline {
             // Kept across restarts, so that at the next one Windows does not touch it before us.
             Drive::release(d.number, false, true)?;
@@ -102,7 +104,7 @@ impl Served {
                 Some(s) => s,
                 None => initiator::login(&name, entry.port)?,
             };
-            let number = initiator::drive_of(session, Duration::from_secs(20)).inspect_err(|_| drop(initiator::logout(&name, session)))?;
+            let number = initiator::drive_of(session, Duration::from_secs(20)).inspect_err(|_| drop(initiator::logout(&name, session, Duration::from_secs(5))))?;
             Ok::<_, io::Error>((session, number))
         };
         let (session, number) = match connect() {
@@ -118,7 +120,7 @@ impl Served {
         let served = Self { entry: entry.clone(), original: d.number, hdd, cache, target, addr, session, server, helpers };
         if Drive::get(number).is_ok_and(|d| d.offline) {
             if let Err(e) = Drive::set_offline(number, false, false) {
-                served.stop(true)?;
+                served.stop(true, PATIENT)?;
                 return Err(e);
             }
         }
@@ -140,8 +142,8 @@ impl Served {
     }
 
     /// To be called after `unmount`.
-    fn stop(self, hdd_present: bool) -> io::Result<()> {
-        if let Err(e) = initiator::logout(&target_name(&self.entry), self.session) {
+    fn stop(self, hdd_present: bool, patience: Duration) -> io::Result<()> {
+        if let Err(e) = initiator::logout(&target_name(&self.entry), self.session, patience) {
             log(format!("{}: {e}", self.entry.model));
         }
         self.target.stop(self.addr);
@@ -217,7 +219,7 @@ impl Service {
         for s in self.slots.lock().unwrap().iter_mut() {
             if let Some(served) = s.served.take() {
                 // Programs are gone by now, or the user asked to stop the service.
-                let r = served.unmount(true).and_then(|()| served.stop(true));
+                let r = served.unmount(true).and_then(|()| served.stop(true, Duration::from_secs(10)));
                 log(format!("{}: closed{}", s.entry.model, r.err().map_or(String::new(), |e| format!(" with a problem: {e}"))));
             }
         }
@@ -235,7 +237,7 @@ impl Service {
                 let served = s.served.take().unwrap();
                 log(format!("{}: disconnected", s.entry.model));
                 let _ = served.unmount(true);
-                let _ = served.stop(false);
+                let _ = served.stop(false, Duration::ZERO);
             }
             if s.served.is_none() {
                 match Served::start(&s.entry) {
@@ -304,7 +306,7 @@ impl Service {
         let (path, size) = place_cache(number, d.size, cache, size)?.for_drive(&d.id);
         secure::create_cache_file(&path, size)?;
         let port = (FIRST_PORT..).find(|p| slots.iter().all(|s| s.entry.port != *p) && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok()).ok_or_else(|| error("no free port"))?;
-        let entry = Entry { id: d.id, size: d.size, model: d.model, letters: drive::letters(number), cache: path.display().to_string(), port };
+        let entry = Entry { id: d.id, size: d.size, model: d.model, number, letters: drive::letters(number), cache: path.display().to_string(), port };
         let undo = |e: io::Error| {
             let _ = fs::remove_file(&path);
             e
@@ -317,7 +319,7 @@ impl Service {
             Err(e) => {
                 slots.pop();
                 let _ = Self::save(&slots);
-                if let Some(d) = Drive::find(&entry.id, entry.size) {
+                if let Some(d) = Drive::find(&entry) {
                     let _ = Drive::set_offline(d.number, false, true);
                 }
                 return Err(undo(e));
@@ -338,9 +340,9 @@ impl Service {
                     return Err(e);
                 }
                 let original = served.original;
-                served.stop(true)?;
+                served.stop(true, PATIENT)?;
                 Drive::set_offline(original, false, true)?;
-            } else if let Some(d) = Drive::find(&s.entry.id, s.entry.size) {
+            } else if let Some(d) = Drive::find(&s.entry) {
                 Drive::set_offline(d.number, false, true)?;
             }
             let _ = fs::remove_file(&s.entry.cache);

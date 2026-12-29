@@ -15,6 +15,9 @@ pub struct Entry {
     pub id: String,
     pub size: u64,
     pub model: String,
+    /// Number it had, where to look for it first.
+    #[serde(default)]
+    pub number: u32,
     /// Letters it had, to talk about it when it is not there.
     pub letters: String,
     /// File on the SSD that holds the copies.

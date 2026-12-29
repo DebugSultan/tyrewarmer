@@ -1,7 +1,10 @@
 //! The iSCSI initiator that is part of Windows.
 
 use super::{error, text, wide};
-use std::{io, mem, time::Duration};
+use std::{
+    io, mem,
+    time::{Duration, Instant},
+};
 use windows::{
     core::PCWSTR,
     Win32::{Foundation::ERROR_INSUFFICIENT_BUFFER, Storage::IscsiDisc::*},
@@ -38,28 +41,38 @@ fn limited<T: Send + 'static>(call: impl FnOnce() -> io::Result<T> + Send + 'sta
 
 /// The session with a target, if there is one: it outlives a crash of the service.
 pub fn session(target: &str) -> io::Result<Option<Session>> {
-    let target = target.to_string();
-    limited(move || Ok(find_session(&target)))
+    Ok(sessions()?.into_iter().find(|(name, _)| name == target).map(|(_, s)| s))
 }
 
-fn find_session(target: &str) -> Option<Session> {
-    let mut bytes = 0u32;
-    loop {
-        let mut buffer = vec![0u64; bytes as usize / 8 + 1];
-        let (mut size, mut count) = ((buffer.len() * 8) as u32, 0);
-        // SAFETY: the buffer has the size stated and the alignment of the structures; the names
-        // it points to are inside of it.
-        unsafe {
-            match GetIScsiSessionListW(&mut size, &mut count, buffer.as_mut_ptr().cast()) {
-                0 => {
-                    let list = std::slice::from_raw_parts(buffer.as_ptr().cast::<ISCSI_SESSION_INFOW>(), count as usize);
-                    return list.iter().find(|s| !s.TargetNodeName.is_null() && s.TargetNodeName.to_string().is_ok_and(|n| n == target)).map(|s| s.SessionId);
+/// Every session, with the name of its target.
+fn sessions() -> io::Result<Vec<(String, Session)>> {
+    limited(|| {
+        let mut bytes = 0u32;
+        loop {
+            let mut buffer = vec![0u64; bytes as usize / 8 + 1];
+            let (mut size, mut count) = ((buffer.len() * 8) as u32, 0);
+            // SAFETY: the buffer has the size stated and the alignment of the structures; the
+            // names it points to are inside of it.
+            unsafe {
+                match GetIScsiSessionListW(&mut size, &mut count, buffer.as_mut_ptr().cast()) {
+                    0 => {
+                        let list = std::slice::from_raw_parts(buffer.as_ptr().cast::<ISCSI_SESSION_INFOW>(), count as usize);
+                        // The first name is missing while the session is not connected.
+                        let name = |s: &ISCSI_SESSION_INFOW| [s.TargetNodeName, s.TargetName].iter().filter(|n| !n.is_null()).find_map(|n| n.to_string().ok()).unwrap_or_default();
+                        return Ok(list.iter().map(|s| (name(s), s.SessionId)).collect());
+                    }
+                    e if e == ERROR_INSUFFICIENT_BUFFER.0 => bytes = size.max(bytes * 2 + 1024),
+                    e => return check("sessions", e).map(|()| Vec::new()),
                 }
-                e if e == ERROR_INSUFFICIENT_BUFFER.0 => bytes = size.max(bytes * 2 + 1024),
-                _ => return None,
             }
         }
-    }
+    })
+}
+
+/// Drives that belong to a target. When it does not answer, whoever opens them waits a minute.
+pub fn drives() -> Vec<u32> {
+    let all = sessions().unwrap_or_default();
+    all.into_iter().filter_map(|(_, s)| drive_of(s, Duration::ZERO).ok()).collect()
 }
 
 /// Connects to a target.
@@ -82,18 +95,24 @@ fn try_login(target: &str, port: u16) -> io::Result<Session> {
     Ok(session)
 }
 
-pub fn logout(target: &str, session: Session) -> io::Result<()> {
-    let target = target.to_string();
-    limited(move || try_logout(&target, session))
-}
-
-fn try_logout(target: &str, mut session: Session) -> io::Result<()> {
-    let name = wide(target);
-    // SAFETY: the pointers are valid.
-    unsafe {
-        let r = LogoutIScsiTarget(&mut session);
-        let _ = RemoveIScsiStaticTargetW(PCWSTR(name.as_ptr()));
-        check("logout", r)
+/// Ends a session. Windows refuses while a program has the disk open, and there are some that look
+/// at every new disk: it is asked again for as long as `patience`.
+pub fn logout(target: &str, session: Session, patience: Duration) -> io::Result<()> {
+    const BUSY: u32 = 0xefff_0040;
+    let end = Instant::now() + patience;
+    loop {
+        let r = limited(move || {
+            let mut session = session;
+            // SAFETY: the pointer is valid.
+            Ok(unsafe { LogoutIScsiTarget(&mut session) })
+        })?;
+        if r != BUSY || Instant::now() > end {
+            let name = wide(target);
+            // SAFETY: the name is terminated.
+            let _ = unsafe { RemoveIScsiStaticTargetW(PCWSTR(name.as_ptr())) };
+            return check("logout", r);
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -103,7 +122,7 @@ pub fn drive_of(session: Session, wait: Duration) -> io::Result<u32> {
 }
 
 fn find_drive(mut session: Session, wait: Duration) -> io::Result<u32> {
-    let end = std::time::Instant::now() + wait;
+    let end = Instant::now() + wait;
     loop {
         let mut devices: Vec<ISCSI_DEVICE_ON_SESSIONW> = vec![unsafe { mem::zeroed() }; 4];
         let mut count = devices.len() as u32;
@@ -115,7 +134,7 @@ fn find_drive(mut session: Session, wait: Duration) -> io::Result<u32> {
                 }
             }
         }
-        if std::time::Instant::now() > end {
+        if Instant::now() > end {
             return Err(error("the disk did not appear"));
         }
         std::thread::sleep(Duration::from_millis(100));
