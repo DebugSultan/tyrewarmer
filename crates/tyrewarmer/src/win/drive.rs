@@ -300,9 +300,89 @@ impl Volume {
 
 /// Letters of the volumes on a drive, like `D: E:`.
 pub fn letters(number: u32) -> String {
-    let mut l: Vec<String> = Volume::list().into_iter().filter(|v| v.drives.contains(&number) && !v.letter.is_empty()).map(|v| v.letter).collect();
+    let mut l: Vec<String> = lettered(number).unwrap_or_default().into_iter().map(|v| v.1).collect();
     l.sort();
     l.join(" ")
+}
+
+/// Where the volumes with a letter begin on a drive, and their letter. `None` if Windows shows no
+/// volume at all there.
+pub fn lettered(number: u32) -> Option<Vec<(u64, String)>> {
+    let mut mine: Vec<Volume> = Volume::list().into_iter().filter(|v| v.drives == [number]).collect();
+    mine.sort_by_key(|v| v.place.0);
+    (!mine.is_empty()).then(|| mine.into_iter().filter(|v| !v.letter.is_empty()).map(|v| (v.place.0, v.letter)).collect())
+}
+
+/// Name of the volume that has a letter, even if it is not on a drive, like that of a DVD.
+fn holder(letter: &str) -> Option<String> {
+    let (root, mut name) = (wide(format!("{letter}\\")), [0; 64]);
+    // SAFETY: `root` is terminated.
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut name) }.ok()?;
+    Some(text(&name).trim_end_matches('\\').to_string())
+}
+
+/// Whether nothing has this letter, not even a network folder.
+fn is_free(letter: &str) -> bool {
+    // SAFETY: no arguments.
+    let used = unsafe { GetLogicalDrives() };
+    letter.bytes().next().is_some_and(|l| l.is_ascii_uppercase() && used & 1 << (l - b'A') == 0)
+}
+
+fn name(letter: &str, volume: &str) -> io::Result<()> {
+    let (root, volume) = (wide(format!("{letter}\\")), wide(format!("{volume}\\")));
+    // SAFETY: both are terminated.
+    Ok(unsafe { SetVolumeMountPointW(PCWSTR(root.as_ptr()), PCWSTR(volume.as_ptr())) }?)
+}
+
+fn unname(letter: &str) -> io::Result<()> {
+    let root = wide(format!("{letter}\\"));
+    // SAFETY: `root` is terminated.
+    Ok(unsafe { DeleteVolumeMountPointW(PCWSTR(root.as_ptr())) }?)
+}
+
+/// Gives the volumes of a drive the letters they `had`, which Windows may have given to others while
+/// the drive was not there. With `others` those get a new one, except on the drives in `fixed`;
+/// without, only letters that nobody has are taken. Says what it did.
+pub fn restore_letters(number: u32, had: &[(u64, String)], others: bool, fixed: &[u32]) -> Vec<String> {
+    let all = Volume::list();
+    let can = |letter: &String| match holder(letter) {
+        Some(h) => others && !all.iter().any(|v| v.name.eq_ignore_ascii_case(&h) && v.drives.iter().any(|d| fixed.contains(d))),
+        None => is_free(letter),
+    };
+    let wrong: Vec<(&Volume, &String)> = had
+        .iter()
+        .filter_map(|(place, letter)| Some((all.iter().find(|v| v.drives == [number] && v.place.0 == *place && v.letter != *letter)?, letter)))
+        .filter(|(_, letter)| can(letter))
+        .collect();
+    let mut said = Vec::new();
+    // First they leave the letters they have: one may be that of the next.
+    for (v, _) in wrong.iter().filter(|(v, _)| !v.letter.is_empty()) {
+        if let Err(e) = unname(&v.letter) {
+            said.push(format!("{} cannot be changed: {e}", v.letter));
+        }
+    }
+    // Volumes left without a letter, and the one they had.
+    let mut left = Vec::new();
+    for (v, letter) in wrong {
+        if let Some(h) = holder(letter).filter(|_| unname(letter).is_ok()) {
+            left.push((h, letter));
+        }
+        match name(letter, &v.name) {
+            Ok(()) => said.push(format!("{letter} is again the letter of this drive")),
+            Err(e) => {
+                said.push(format!("{letter} cannot be given back to this drive: {e}"));
+                left.push((v.name.clone(), letter));
+            }
+        }
+    }
+    for (volume, letter) in left {
+        let new = ('D'..='Z').map(|l| format!("{l}:")).find(|l| is_free(l) && !had.iter().any(|h| h.1 == *l));
+        said.push(match new.map(|l| name(&l, &volume).map(|()| l)) {
+            Some(Ok(l)) => format!("what was {letter} is now {l}"),
+            _ => format!("what was {letter} has no letter now: give it one in Disk Management"),
+        });
+    }
+    said
 }
 
 /// Unbuffered access to a drive or a file, from many threads.

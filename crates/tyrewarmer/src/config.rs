@@ -22,11 +22,24 @@ pub struct Entry {
     /// Number it had, where to look for it first.
     #[serde(default)]
     pub number: u32,
-    /// Letters it had, to talk about it when it is not there.
-    pub letters: String,
+    /// Where each of its volumes begins, and the letter it has.
+    #[serde(default)]
+    pub volumes: Vec<(u64, String)>,
+    /// It was not connected for a while: others may have its letters for good reason.
+    #[serde(default)]
+    pub away: bool,
     /// File on the SSD that holds the copies.
     pub cache: String,
     pub port: u16,
+}
+
+impl Entry {
+    /// Its letters, like `D: E:`, to talk about it.
+    pub fn letters(&self) -> String {
+        let mut l: Vec<&str> = self.volumes.iter().map(|v| v.1.as_str()).collect();
+        l.sort_unstable();
+        l.join(" ")
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

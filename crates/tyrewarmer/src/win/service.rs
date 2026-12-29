@@ -31,6 +31,8 @@ const FIRST_PORT: u16 = 32600;
 const LOGIN_ENDS: Duration = Duration::from_secs(120);
 /// How long to wait for the SSD after the service starts.
 const EARLY: Duration = Duration::from_secs(20);
+/// How long after a drive is served its letters are still put right.
+const LETTERS: Duration = Duration::from_secs(10);
 /// Times that serving a drive is tried, until it is connected again or the service restarts.
 const ATTEMPTS: u32 = 3;
 /// How long to wait for the programs that look at the disk while it goes away.
@@ -71,6 +73,7 @@ struct Served {
     adapter: Option<u8>,
     server: JoinHandle<()>,
     helpers: Vec<JoinHandle<()>>,
+    since: Instant,
 }
 
 fn target_name(e: &Entry) -> String {
@@ -91,7 +94,7 @@ fn alone(e: &Entry) -> bool {
 /// restart too.
 fn give_back(e: &Entry, d: &Drive, persist: bool) -> io::Result<()> {
     if !alone(e) {
-        return Err(error(format!("Windows is still using the drive {} through TyreWarmer: wait a minute and try again, or restart the computer", e.letters)));
+        return Err(error(format!("Windows is still using the drive {} through TyreWarmer: wait a minute and try again, or restart the computer", e.letters())));
     }
     Drive::set_offline(d.number, false, persist)
 }
@@ -109,7 +112,8 @@ impl Served {
             if let Err(back) = give_back(entry, &d, false) {
                 return error(format!("{e}\n  {back}"));
             }
-            let letter = entry.letters.split(' ').next_back().unwrap_or_default();
+            let letters = entry.letters();
+            let letter = letters.split(' ').next_back().unwrap_or_default();
             error(format!("{e}\n  The drive works without a cache. If this does not go away: tyrewarmer detach {letter} and then attach it again"))
         };
         // What it takes first: without it there is no reason to take the drive from who uses it.
@@ -169,7 +173,7 @@ impl Served {
                 return Err(e);
             }
         };
-        let served = Self { entry: entry.clone(), hdd, cache, target, addr, session, adapter: Drive::adapter(number).ok(), server, helpers };
+        let served = Self { entry: entry.clone(), hdd, cache, target, addr, session, adapter: Drive::adapter(number).ok(), server, helpers, since: Instant::now() };
         if Drive::get(number).is_ok_and(|d| d.offline) {
             if let Err(e) = Drive::set_offline(number, false, false) {
                 served.stop(true, PATIENT)?;
@@ -201,6 +205,35 @@ impl Served {
             if v.content().and_then(|c| self.cache.learn(v.place.0, &c)).is_ok() && locked.iter().any(|l| l.0 == v.place.0) {
                 log(format!("{}: {} was unlocked, its copies are kept from now on", self.entry.model, v.letter));
             }
+        }
+    }
+
+    /// The drive we serve comes after all the others, and at every start Windows may have given its
+    /// letters to a new one. At first it gets them back, later the changes of the user are written
+    /// down in `entry`. Returns whether there were any.
+    fn keep_letters(&self, entry: &mut Entry) -> bool {
+        let Ok(number) = self.number() else { return false };
+        if self.since.elapsed() < LETTERS {
+            let fixed = system_drives();
+            for m in drive::restore_letters(number, &entry.volumes, fixed.is_ok() && !entry.away, &fixed.unwrap_or_default()) {
+                log(format!("{}: {m}", entry.model));
+            }
+            return false;
+        }
+        let Some(volumes) = drive::lettered(number).filter(|v| *v != entry.volumes || entry.away) else { return false };
+        (entry.volumes, entry.away) = (volumes, false);
+        true
+    }
+
+    /// Waits for Windows to show the volumes of a drive that was just connected.
+    fn wait_volumes(&self, entry: &Entry) {
+        let Ok(number) = self.number() else { return };
+        let there = || {
+            let all = Volume::list();
+            entry.volumes.iter().all(|(place, _)| all.iter().any(|v| v.drives == [number] && v.place.0 == *place))
+        };
+        while !there() && self.since.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -297,7 +330,7 @@ pub fn give_all_back() -> io::Result<()> {
             Some(d) => give_back(&e, &d, true)?,
             None => println!("{} is not connected: when it is, bring it online in Disk Management", e.model),
         }
-        println!("{} works on its own again. This file can be deleted: {}", e.letters, e.cache);
+        println!("{} works on its own again. This file can be deleted: {}", e.letters(), e.cache);
     }
     Ok(())
 }
@@ -444,6 +477,7 @@ impl Service {
         let mut slots = self.slots.lock().unwrap();
         self.release_ports(&slots);
         self.renew_ports(&mut slots);
+        let mut changed = false;
         for s in slots.iter_mut() {
             if s.served.as_ref().is_some_and(|x| !x.hdd.present()) {
                 let served = s.served.take().unwrap();
@@ -452,12 +486,15 @@ impl Service {
             }
             if let Some(served) = &s.served {
                 served.learn();
+                changed |= served.keep_letters(&mut s.entry);
             }
             // Every attempt takes the drive away for a moment: not forever, if it never works.
             let enough = s.taken >= ATTEMPTS && Drive::find(&s.entry).is_some_and(|d| !d.offline);
             if s.served.is_none() && !enough {
                 match Served::start(&s.entry, &mut s.taken, self.early()) {
                     Ok(served) => {
+                        served.wait_volumes(&s.entry);
+                        served.keep_letters(&mut s.entry);
                         s.served = Some(served);
                         s.taken = 0;
                         s.problem.clear();
@@ -469,9 +506,16 @@ impl Service {
                             log(format!("{}: {e}", s.entry.model));
                             s.problem = e;
                         }
+                        if !s.entry.away && !self.early() && Drive::find(&s.entry).is_none() {
+                            s.entry.away = true;
+                            changed = true;
+                        }
                     }
                 }
             }
+        }
+        if changed {
+            let _ = self.save(&slots).inspect_err(|e| log(format!("cannot save the configuration: {e}")));
         }
     }
 
@@ -527,7 +571,7 @@ impl Service {
         let (path, size) = place_cache(number, d.size, cache, size)?.for_drive(&d.id);
         secure::create_cache_file(&path, size)?;
         let port = port::reserve(FIRST_PORT).inspect_err(|_| drop(fs::remove_file(&path)))?;
-        let entry = Entry { id: d.id, size: d.size, model: d.model, number, letters: drive::letters(number), cache: path.display().to_string(), port };
+        let entry = Entry { id: d.id, size: d.size, model: d.model, number, volumes: drive::lettered(number).unwrap_or_default(), away: false, cache: path.display().to_string(), port };
         let undo = |e: io::Error| {
             let _ = fs::remove_file(&path);
             e
@@ -549,7 +593,7 @@ impl Service {
         }
         let least = sizing::advice(entry.size).least;
         let small = if size < least << 30 { format!("\nThat is little for this drive: with less than {least} GB, what one game reads may not fit") } else { String::new() };
-        Ok(format!("{} now uses {} of {} as a cache{small}", entry.letters, human(size), cache))
+        Ok(format!("{} now uses {} of {} as a cache{small}", entry.letters(), human(size), cache))
     }
 
     fn check_copies(&self) -> io::Result<String> {
@@ -611,7 +655,7 @@ impl Service {
 impl Slot {
     fn letters(&self) -> String {
         let now = self.served.as_ref().and_then(|s| s.number().ok()).map(drive::letters).unwrap_or_default();
-        if now.is_empty() { self.entry.letters.clone() } else { now }
+        if now.is_empty() { self.entry.letters() } else { now }
     }
     fn status(&self) -> DiskStatus {
         let forgotten: Vec<String> = self.served.iter().flat_map(|s| s.volumes()).filter(|(_, kept)| !kept).map(|(v, _)| v.letter).collect();
