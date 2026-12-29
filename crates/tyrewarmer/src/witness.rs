@@ -18,7 +18,7 @@
 use crate::{
     buf::PAGE,
     disk::Disk,
-    ntfs::{read, Run, Volume},
+    ntfs::{read, Run, Volume, PLACES, TABLE},
 };
 use std::io;
 use xxhash_rust::xxh3::{xxh3_64, Xxh3};
@@ -34,9 +34,6 @@ const MAX: usize = PER_PAGE * AREA / PAGE;
 /// Size of the seals on the SSD.
 pub const SEALS: usize = 8 * PAGE;
 
-/// Places in one volume, and which of them is the record of the file table itself.
-const PLACES: usize = 5;
-const TABLE: usize = 1;
 
 struct Place {
     offset: u64,
@@ -145,7 +142,7 @@ impl Witness {
                 };
                 (e.places.clone(), Some(e))
             } else if let Some((places, _)) = Volume::open(disk, p.start, p.end).and_then(|v| Some((v.places()?, v.table()?))) {
-                (places, None)
+                (places.to_vec(), None)
             } else {
                 continue;
             };

@@ -13,6 +13,9 @@ const LARGEST_TABLE: u64 = 4 << 30;
 
 /// Part of the drive, in bytes: where it starts and how long it is.
 pub type Run = (u64, u64);
+/// How many places are watched in a volume, and which one is the record of the file table.
+pub const PLACES: usize = 5;
+pub const TABLE: usize = 1;
 
 pub struct Volume<'a> {
     disk: &'a dyn Disk,
@@ -145,11 +148,11 @@ impl<'a> Volume<'a> {
     /// Where every driver that writes to the volume leaves a trace, except for a few: the boot
     /// sector, the record of the file table, the next three (the last is the volume record), and the
     /// two restart pages of the log.
-    pub fn places(&self) -> Option<Vec<(u64, usize)>> {
+    pub fn places(&self) -> Option<[(u64, usize); PLACES]> {
         let log = self.record(self.table + self.record * 2)?;
         let log = self.runs(attribute(&log, DATA, 0)?)?.first()?.0;
         let record = self.record as usize;
-        (log + 8192 <= self.end).then(|| vec![(self.start, 512), (self.table, record), (self.table + self.record, record * 3), (log, 4096), (log + 4096, 4096)])
+        (log + 8192 <= self.end).then(|| [(self.start, 512), (self.table, record), (self.table + self.record, record * 3), (log, 4096), (log + 4096, 4096)])
     }
 
     /// Where the file table is, all of it. It has a record for each file, that changes every time
@@ -207,7 +210,7 @@ impl<'a> Volume<'a> {
             let (age, users, flags) = (num(&p, area, 8)?, num(&p, area + 12, 2)?, num(&p, area + 14, 2)?);
             (&p[..4] == b"RSTR").then_some((age, users != 0xffff && flags & 2 == 0))
         };
-        let Some([.., a, b]) = self.places().map(|p| <[(u64, usize); 5]>::try_from(p).expect("five places")) else { return false };
+        let Some([_, _, _, a, b]) = self.places() else { return false };
         match (page(a.0), page(b.0)) {
             // The last one written counts.
             (Some(a), Some(b)) if a.0 == b.0 => a.1 && b.1,
