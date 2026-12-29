@@ -7,6 +7,10 @@ use std::{fs, io, path::Path};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     pub disks: Vec<Entry>,
+    /// Ports still reserved although their drive was detached, with the name of the target:
+    /// Windows was not done with it, and would connect to whoever took the port.
+    #[serde(default)]
+    pub leftover: Vec<(String, u16)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

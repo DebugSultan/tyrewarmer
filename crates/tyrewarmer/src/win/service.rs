@@ -5,7 +5,7 @@ use super::{
     error, initiator, pipe, port, secure,
 };
 use crate::{
-    cache::{Cache, Start},
+    cache::{Cache, Memory, Start},
     config::{self, Answer, Config, DiskStatus, Entry, Request},
     disk::Disk,
     iscsi::Target,
@@ -82,10 +82,11 @@ impl Served {
         let begin = Instant::now();
         let hdd = Arc::new(Raw::drive(d)?);
         let ssd = Raw::file(Path::new(&entry.cache)).map_err(|e| error(format!("cannot open {}: {e}", entry.cache)))?;
-        let (cache, start) = Cache::open(hdd.clone(), Arc::new(ssd), &entry.id)?;
+        let (cache, start) = Cache::open(hdd.clone(), Arc::new(ssd), &entry.id, Box::new(FailureNote(data_folder().join(format!("{}.failed", entry.id)))))?;
         log(match start {
             Start::New => format!("{}: new cache", entry.model),
             Start::Kept { lines, clean } => format!("{}: {lines} copies kept{}", entry.model, if clean { "" } else { ", after an interruption" }),
+            Start::Failed => format!("{}: the SSD had failed, starting again from an empty cache", entry.model),
             Start::Changed => format!("{}: the drive was used without TyreWarmer, starting again from an empty cache", entry.model),
         });
         let name = target_name(entry);
@@ -154,6 +155,23 @@ impl Served {
     }
 }
 
+/// A file that exists if the SSD failed.
+struct FailureNote(PathBuf);
+impl Memory for FailureNote {
+    fn failed(&self) -> bool {
+        // If in doubt, it did.
+        self.0.try_exists().unwrap_or(true)
+    }
+    fn set_failed(&self, failed: bool) -> io::Result<()> {
+        if failed {
+            log(format!("the SSD failed, the hard drive goes on alone ({})", self.0.display()));
+            fs::File::create(&self.0)?.sync_all()
+        } else {
+            fs::remove_file(&self.0)
+        }
+    }
+}
+
 struct Shared(Arc<Cache>);
 impl Disk for Shared {
     fn len(&self) -> u64 {
@@ -178,6 +196,7 @@ struct Slot {
 
 pub struct Service {
     slots: Mutex<Vec<Slot>>,
+    leftover: Mutex<Vec<(String, u16)>>,
     /// How things were the last time nobody was working on the slots.
     seen: Mutex<Vec<DiskStatus>>,
     stopping: Mutex<bool>,
@@ -189,15 +208,26 @@ impl Service {
         secure::folder(&data_folder(), secure::READABLE)?;
         let config = config::load(&Self::config_path())?;
         let slots = config.disks.into_iter().map(|entry| Slot { entry, served: None, problem: "starting".into() }).collect();
-        Ok(Arc::new(Self { slots: Mutex::new(slots), seen: Mutex::default(), stopping: Mutex::new(false), wake: Condvar::new() }))
+        Ok(Arc::new(Self { slots: Mutex::new(slots), leftover: Mutex::new(config.leftover), seen: Mutex::default(), stopping: Mutex::new(false), wake: Condvar::new() }))
     }
 
     fn config_path() -> PathBuf {
         data_folder().join("config.json")
     }
 
-    fn save(slots: &[Slot]) -> io::Result<()> {
-        config::save(&Self::config_path(), &Config { disks: slots.iter().map(|s| s.entry.clone()).collect() })
+    fn save(&self, slots: &[Slot]) -> io::Result<()> {
+        config::save(&Self::config_path(), &Config { disks: slots.iter().map(|s| s.entry.clone()).collect(), leftover: self.leftover.lock().unwrap().clone() })
+    }
+
+    /// Gives back the ports Windows will not connect to any more. The others are kept.
+    fn release_ports(&self) {
+        self.leftover.lock().unwrap().retain(|(target, port)| {
+            let gone = matches!(initiator::session(target), Ok(None));
+            if gone {
+                port::release(*port);
+            }
+            !gone
+        });
     }
 
     /// Serves until [`Service::stop`], then gives everything back in order.
@@ -209,6 +239,7 @@ impl Service {
                 log(format!("commands are not available: {e}"));
             }
         });
+        self.release_ports();
         let mut stopping = self.stopping.lock().unwrap();
         while !*stopping {
             drop(stopping);
@@ -310,17 +341,18 @@ impl Service {
         let entry = Entry { id: d.id, size: d.size, model: d.model, number, letters: drive::letters(number), cache: path.display().to_string(), port };
         let undo = |e: io::Error| {
             let _ = fs::remove_file(&path);
-            port::release(port);
+            self.leftover.lock().unwrap().push((target_name(&entry), port));
+            self.release_ports();
             e
         };
         // Written before touching the drive: if the power goes now, the next start takes over.
         slots.push(Slot { entry: entry.clone(), served: None, problem: String::new() });
-        let started = Self::save(&slots).and_then(|()| Served::start(&entry));
+        let started = self.save(&slots).and_then(|()| Served::start(&entry));
         match started {
             Ok(served) => slots.last_mut().unwrap().served = Some(served),
             Err(e) => {
                 slots.pop();
-                let _ = Self::save(&slots);
+                let _ = self.save(&slots);
                 if let Some(d) = Drive::find(&entry) {
                     let _ = Drive::set_offline(d.number, false, true);
                 }
@@ -364,14 +396,17 @@ impl Service {
             } else if let Some(d) = Drive::find(&s.entry) {
                 Drive::set_offline(d.number, false, true)?;
             }
-            port::release(s.entry.port);
-            let _ = fs::remove_file(&s.entry.cache);
+            self.leftover.lock().unwrap().push((target_name(&s.entry), s.entry.port));
+            if let Err(e) = fs::remove_file(&s.entry.cache) {
+                log(format!("{}: {} was not deleted: {e}", s.entry.model, s.entry.cache));
+            }
             if let Some(folder) = Path::new(&s.entry.cache).parent() {
                 let _ = fs::remove_dir(folder); // only if empty
             }
             log(format!("{}: detached", s.entry.model));
             slots.remove(i);
-            Self::save(&slots)?;
+            self.release_ports();
+            self.save(&slots)?;
             done.push(letters);
         }
         match (done.is_empty(), letter) {
@@ -441,6 +476,8 @@ fn place_cache(hdd: u32, hdd_size: u64, letter: &str, size: Option<u64>) -> io::
     if drive::file_system(&root) != "NTFS" {
         return refuse("it is not formatted as NTFS".into());
     }
+    // Perhaps a cache was deleted just now.
+    let _ = v.flush();
     let (free, _) = drive::space(&root)?;
     let system = system_drives()?.contains(&ssd.number);
     // On an SSD of its own there is nothing else to leave room for.

@@ -23,7 +23,10 @@ use std::{
     collections::BTreeMap,
     io,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
         Arc, Condvar, Mutex, MutexGuard,
     },
     time::{Duration, Instant, SystemTime},
@@ -68,6 +71,13 @@ const TOO_LONG: Duration = Duration::from_millis(60);
 /// Most that can be queued to be read ahead, by all streams.
 const MAX_AHEAD_QUEUE: u64 = 16 << 20;
 
+/// Remembers, somewhere that is not the SSD, that it failed: it could come back with old copies.
+pub trait Memory: Send + Sync {
+    fn failed(&self) -> bool;
+    /// Durable when it returns.
+    fn set_failed(&self, failed: bool) -> io::Result<()>;
+}
+
 pub struct Cache {
     hdd: Arc<dyn Disk>,
     ssd: Arc<dyn Disk>,
@@ -83,6 +93,9 @@ pub struct Cache {
     witness: Mutex<Witness>,
     /// Set when the SSD fails: from then on only the hard drive is used.
     broken: AtomicBool,
+    memory: Box<dyn Memory>,
+    /// Held while the failure is being written down: until then no write may go on.
+    failing: Mutex<()>,
     /// Set once the SSD, after failing, has accepted that its content is void.
     voided: AtomicBool,
     stats: Counters,
@@ -187,6 +200,8 @@ pub enum Start {
     New,
     /// The copies of the last time are good.
     Kept { lines: usize, clean: bool },
+    /// The SSD failed while it was being used: what it has is old.
+    Failed,
     /// The drive was changed by someone else: everything was dropped.
     Changed,
 }
@@ -220,7 +235,7 @@ fn now() -> u32 {
 /// Reads any range from a disk that wants aligned memory and whole pages.
 fn read_pages(disk: &dyn Disk, offset: u64, out: &mut [u8]) -> io::Result<()> {
     let page = PAGE as u64;
-    if offset % page == 0 && out.len() % PAGE == 0 && out.as_ptr() as usize % PAGE == 0 {
+    if offset.is_multiple_of(page) && out.len().is_multiple_of(PAGE) && (out.as_ptr() as usize).is_multiple_of(PAGE) {
         return disk.read(offset, out);
     }
     let start = offset / page * page;
@@ -256,7 +271,7 @@ fn layout(ssd: u64, hdd: u64) -> io::Result<Layout> {
 
 impl Cache {
     /// Opens the cache for `hdd` stored on `ssd`, keeping the copies that can be trusted.
-    pub fn open(hdd: Arc<dyn Disk>, ssd: Arc<dyn Disk>, serial: &str) -> io::Result<(Arc<Self>, Start)> {
+    pub fn open(hdd: Arc<dyn Disk>, ssd: Arc<dyn Disk>, serial: &str, memory: Box<dyn Memory>) -> io::Result<(Arc<Self>, Start)> {
         let l = layout(ssd.len(), hdd.len())?;
         let mut head = Buf::new(PAGE);
         ssd.read(0, &mut head)?;
@@ -265,7 +280,9 @@ impl Cache {
         let same = valid && [field(1), field(2), field(3), field(4)] == [hdd.len(), l.line, u64::from(l.slots), xxh3_64(serial.as_bytes())];
         let (mut start, mut id, mut index) = (Start::New, field(0), None);
         let mut marks = vec![0; MARKS];
-        if same {
+        if memory.failed() {
+            start = Start::Failed;
+        } else if same {
             let mut saved = Buf::new(witness::AREA);
             ssd.read(WITNESS_AT, &mut saved)?;
             start = Start::Changed;
@@ -300,6 +317,10 @@ impl Cache {
             ssd.write(0, &Buf::new(PAGE))?;
             ssd.flush()?;
         }
+        if start == Start::Failed {
+            // Only now that the old copies are gone for good.
+            memory.set_failed(false)?;
+        }
         let witness = Witness::observe(&*hdd)?;
         let regions = (0..MARKS as u32 * 8).filter(|r| marks[*r as usize / 8] >> (r % 8) & 1 == 1);
         let regions = regions.map(|r| (r, Region { active: 0, last: Instant::now() })).collect();
@@ -311,6 +332,8 @@ impl Cache {
             marks: Mutex::new(Marks { bits: marks, regions }),
             witness: Mutex::new(witness),
             broken: AtomicBool::new(false),
+            memory,
+            failing: Mutex::new(()),
             voided: AtomicBool::new(false),
             stats: Counters::default(),
             id,
@@ -352,9 +375,12 @@ impl Cache {
 
     /// The SSD failed. Its copies can no longer be kept right, so they are not used any more.
     fn fail(&self) {
-        if self.broken.swap(true, Relaxed) {
+        let _failing = self.failing.lock().unwrap();
+        if self.broken.swap(true, SeqCst) {
             return;
         }
+        // If this fails too, the system disk is gone and so is everything else.
+        let _ = self.memory.set_failed(true);
         {
             let mut st = self.state();
             st.index.retain(|_| false);
@@ -637,7 +663,7 @@ impl Cache {
             }
             let part = &data[i * line..data.len().min((i + n) * line)];
             let padded;
-            let part = if part.len() % line == 0 {
+            let part = if part.len().is_multiple_of(line) {
                 part
             } else {
                 let mut b = Buf::new(n * line);
@@ -794,6 +820,11 @@ impl Cache {
                 self.ssd.flush()?;
             }
         }
+        drop(witness);
+        if !self.working() {
+            // Perhaps nothing on the SSD tells of this write: it must be known that it failed.
+            drop(self.failing.lock().unwrap());
+        }
         Ok(())
     }
 
@@ -886,7 +917,7 @@ struct Copy {
 impl Copy {
     /// Whether it can be read straight into the buffer.
     fn aligned(&self) -> bool {
-        self.at as usize % PAGE == 0 && self.range.len() % PAGE == 0 && self.range.start % PAGE == 0
+        (self.at as usize).is_multiple_of(PAGE) && self.range.len().is_multiple_of(PAGE) && self.range.start.is_multiple_of(PAGE)
     }
 }
 

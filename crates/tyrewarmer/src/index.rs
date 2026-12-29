@@ -210,7 +210,7 @@ impl Index {
     pub fn load(slots: u32, pages: &[u8], keep: impl Fn(u32) -> bool) -> Self {
         let mut index = Self::new(slots);
         let mut found = Vec::new();
-        for (slot, e) in pages.chunks_exact(ENTRY).take(slots as usize).enumerate() {
+        for (slot, e) in pages.as_chunks::<ENTRY>().0.iter().take(slots as usize).enumerate() {
             let word = |at: usize| u32::from_le_bytes(e[at..at + 4].try_into().unwrap());
             if word(0) != 0 {
                 found.push((word(4), slot as u32, word(0) - 1, u64::from_le_bytes(e[8..].try_into().unwrap())));

@@ -213,6 +213,12 @@ impl Volume {
         (unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) } > 0).then(|| text(&target))
     }
 
+    /// Writes down everything still in memory. Until then, or for minutes, the space of deleted
+    /// files counts as taken.
+    pub fn flush(&self) -> io::Result<()> {
+        open_device(&self.name, (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0)?.sync_all()
+    }
+
     pub fn with_letter(letter: &str) -> io::Result<Self> {
         let letter = format!("{}:", letter.trim_end_matches(['\\', ':']).to_uppercase());
         Self::list().into_iter().find(|v| !v.letter.is_empty() && v.letter == letter).ok_or_else(|| error(format!("there is no volume {letter}")))

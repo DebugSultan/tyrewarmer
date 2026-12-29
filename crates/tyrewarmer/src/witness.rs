@@ -44,7 +44,7 @@ fn le(b: &[u8], at: usize, len: usize) -> u64 {
 }
 
 fn read(disk: &dyn Disk, offset: u64, len: usize) -> io::Result<Buf> {
-    if offset.checked_add(len as u64).is_none_or(|end| end > disk.len()) || offset % 512 != 0 {
+    if offset.checked_add(len as u64).is_none_or(|end| end > disk.len()) || !offset.is_multiple_of(512) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut b = Buf::new(len);
@@ -152,24 +152,24 @@ impl Witness {
     /// be trusted; `None` means that nothing can.
     pub fn verify(disk: &dyn Disk, saved: &[u8]) -> Option<Vec<(u64, u64)>> {
         let mut covered = Vec::new();
-        for page in saved.chunks_exact(PAGE) {
+        for page in saved.as_chunks::<PAGE>().0 {
             if le(page, 0, 8) != xxh3_64(&page[8..]) {
                 return None;
             }
-            for e in page[HEADER..].chunks_exact(ENTRY).take(le(page, 8, 4) as usize) {
+            for e in page[HEADER..].as_chunks::<ENTRY>().0.iter().take(le(page, 8, 4) as usize) {
                 let (offset, len) = (le(e, 0, 8), le(e, 8, 4) as usize);
                 if len > 1 << 20 {
                     return None;
                 }
                 let hash = xxh3_64(&read(disk, offset, len).ok()?);
-                if !e[16..].chunks_exact(8).any(|h| le(h, 0, 8) == hash) {
+                if !e[16..].as_chunks::<8>().0.iter().any(|h| le(h, 0, 8) == hash) {
                     return None;
                 }
             }
         }
         // The layout is unchanged too, being one of the places, so it can be read again.
         for p in partitions(disk).ok()?.0 {
-            let known = |offset: u64| saved.chunks_exact(PAGE).any(|page| page[HEADER..].chunks_exact(ENTRY).take(le(page, 8, 4) as usize).any(|e| le(e, 0, 8) == offset));
+            let known = |offset: u64| saved.as_chunks::<PAGE>().0.iter().any(|page| page[HEADER..].as_chunks::<ENTRY>().0.iter().take(le(page, 8, 4) as usize).any(|e| le(e, 0, 8) == offset));
             if ntfs_places(disk, &p).is_some_and(|places| places.iter().all(|(offset, _)| known(*offset))) {
                 covered.push((p.start, p.end));
             }
@@ -180,7 +180,7 @@ impl Witness {
     /// The record to save.
     pub fn save(&self, area: &mut [u8]) {
         area.fill(0);
-        for (n, page) in area.chunks_exact_mut(PAGE).enumerate() {
+        for (n, page) in area.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
             let places = self.places.iter().skip(n * PER_PAGE).take(PER_PAGE);
             page[8..12].copy_from_slice(&(places.len() as u32).to_le_bytes());
             for (p, e) in places.zip(page[HEADER..].chunks_exact_mut(ENTRY)) {

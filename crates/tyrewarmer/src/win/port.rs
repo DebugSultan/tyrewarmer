@@ -61,6 +61,10 @@ pub fn listen_on(port: u16) -> io::Result<TcpListener> {
         if WSAIoctl(s, SIO_ASSOCIATE_PORT_RESERVATION, Some((&raw const token).cast()), size_of_val(&token) as u32, Some((&raw mut out).cast()), size_of_val(&out) as u32, &mut returned, None, None) != 0 {
             return failed();
         }
+        // Not together with anyone who listens on every address.
+        if setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, Some(&1i32.to_ne_bytes())) != 0 {
+            return failed();
+        }
         let address = SOCKADDR_IN { sin_family: AF_INET, sin_port: port.to_be(), sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes([127, 0, 0, 1]) } }, sin_zero: [0; 8] };
         if bind(s, (&raw const address).cast(), size_of_val(&address) as i32) != 0 || listen(s, 16) != 0 {
             return failed();

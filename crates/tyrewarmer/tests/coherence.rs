@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use tyrewarmer::{
-    cache::{Cache, Start},
+    cache::{Cache, Memory, Start},
     disk::Disk,
 };
 
@@ -104,7 +104,7 @@ impl Disk for Sim {
         if self.fail.load(SeqCst) || (offset <= bad && bad < offset + buf.len() as u64) {
             return Err(io::ErrorKind::Other.into());
         }
-        assert!(offset % 512 == 0 && buf.len() % 512 == 0);
+        assert!(offset.is_multiple_of(512) && buf.len().is_multiple_of(512));
         self.delay();
         buf.copy_from_slice(&self.inner.lock().unwrap().now[offset as usize..][..buf.len()]);
         self.delay();
@@ -115,7 +115,7 @@ impl Disk for Sim {
         if self.fail.load(SeqCst) {
             return Err(io::ErrorKind::Other.into());
         }
-        assert!(offset % 512 == 0 && data.len() % 512 == 0);
+        assert!(offset.is_multiple_of(512) && data.len().is_multiple_of(512));
         self.delay();
         {
             let mut i = self.inner.lock().unwrap();
@@ -166,22 +166,40 @@ fn drive(rng: &mut Rng) -> Vec<u8> {
 }
 const LOG: u64 = (PART + 2 * MB) as u64;
 
+/// What is written on the system disk.
+#[derive(Default)]
+struct Note(Arc<AtomicBool>);
+impl Memory for Note {
+    fn failed(&self) -> bool {
+        self.0.load(SeqCst)
+    }
+    fn set_failed(&self, failed: bool) -> io::Result<()> {
+        self.0.store(failed, SeqCst);
+        Ok(())
+    }
+}
+
 struct Machine {
     hdd: Arc<Sim>,
     ssd: Arc<Sim>,
     cache: Arc<Cache>,
     start: Start,
+    distrust: Arc<AtomicBool>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Machine {
     fn boot(hdd: Vec<u8>, ssd: Vec<u8>, requests: i64) -> io::Result<Self> {
+        Self::boot_with(hdd, ssd, requests, Arc::default())
+    }
+    /// `distrust` is the note on the system disk that the SSD failed.
+    fn boot_with(hdd: Vec<u8>, ssd: Vec<u8>, requests: i64, distrust: Arc<AtomicBool>) -> io::Result<Self> {
         let power = Arc::new(Power(i64::MAX.into()));
         let (hdd, ssd) = (Sim::new(hdd, &power), Sim::new(ssd, &power));
         power.0.store(requests, SeqCst);
-        let (cache, start) = Cache::open(hdd.clone(), ssd.clone(), "S1")?;
+        let (cache, start) = Cache::open(hdd.clone(), ssd.clone(), "S1", Box::new(Note(distrust.clone())))?;
         let workers = cache.start_workers();
-        Ok(Self { hdd, ssd, cache, start, workers })
+        Ok(Self { hdd, ssd, cache, start, distrust, workers })
     }
     fn close(self) -> (Vec<u8>, Vec<u8>) {
         self.cache.close().unwrap();
@@ -249,7 +267,7 @@ fn random_use_with_power_failures() {
                     // it would be if everything had been written, and go on.
                     let power = Arc::new(Power(requests.into()));
                     let (h, s) = (Sim::new(hdd.clone(), &power), Sim::new(ssd.clone(), &power));
-                    let _ = Cache::open(h, s.clone(), "S1");
+                    let _ = Cache::open(h, s.clone(), "S1", Box::<Note>::default());
                     ssd = s.after_crash(&mut rng);
                     continue;
                 }
@@ -289,7 +307,7 @@ fn random_use_with_power_failures() {
             };
             let m = Machine::boot(hdd.clone(), ssd.clone(), i64::MAX).unwrap();
             m.compare(&format!("seed {seed} life {life}, after restart ({:?})", m.start));
-            assert_eq!(m.cache.stats().broken, false);
+            assert!(!m.cache.stats().broken);
             // Continue from the state before the comparison, which is the harder one.
             drop(m.close());
         }
@@ -418,7 +436,7 @@ fn a_drive_used_elsewhere_empties_the_cache() {
     }
     // A different drive of the same size.
     let power = Arc::new(Power(i64::MAX.into()));
-    let (_, start) = Cache::open(Sim::new(hdd, &power), Sim::new(ssd, &power), "S2").unwrap();
+    let (_, start) = Cache::open(Sim::new(hdd, &power), Sim::new(ssd, &power), "S2", Box::<Note>::default()).unwrap();
     assert_eq!(start, Start::New);
 }
 
@@ -467,10 +485,10 @@ fn a_power_failure_while_emptying_does_not_revive_old_copies() {
     for requests in 0..60 {
         let power = Arc::new(Power(requests.into()));
         let (h, s) = (Sim::new(hdd.clone(), &power), Sim::new(ssd.clone(), &power));
-        let opened = Cache::open(h, s.clone(), "S1").is_ok();
+        let opened = Cache::open(h, s.clone(), "S1", Box::<Note>::default()).is_ok();
         for _ in 0..10 {
             let calm = Arc::new(Power(i64::MAX.into()));
-            let (_, start) = Cache::open(Sim::new(hdd.clone(), &calm), Sim::new(s.after_crash(&mut rng), &calm), "S1").unwrap();
+            let (_, start) = Cache::open(Sim::new(hdd.clone(), &calm), Sim::new(s.after_crash(&mut rng), &calm), "S1", Box::<Note>::default()).unwrap();
             assert!(!matches!(start, Start::Kept { lines: 1.., .. }), "power lost after {requests} requests: {start:?}");
         }
         if opened {
@@ -569,4 +587,23 @@ fn a_long_copy_does_not_starve_the_others() {
         over.store(true, SeqCst);
     });
     drop(m.close());
+}
+
+#[test]
+fn a_ssd_that_comes_back_after_a_power_failure_is_not_trusted() {
+    let mut rng = Rng(12);
+    let (hdd, ssd) = warm(&mut rng);
+    for round in 0..6 {
+        let m = Machine::boot(hdd.clone(), ssd.clone(), i64::MAX).unwrap();
+        m.ssd.fail.store(true, SeqCst);
+        for i in 0..20 {
+            m.cache.write((22 * MB + i * 65536) as u64, &[round as u8 + 1; 65536]).unwrap();
+        }
+        m.hdd.flush().unwrap();
+        let distrust = m.distrust.clone();
+        let (hdd, ssd) = m.crash(&mut rng);
+        let m = Machine::boot_with(hdd, ssd, i64::MAX, distrust).unwrap();
+        m.compare("SSD back after a power failure");
+        drop(m.close());
+    }
 }
