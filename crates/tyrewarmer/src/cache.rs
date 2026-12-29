@@ -16,6 +16,7 @@ use crate::{
     buf::{Buf, PAGE},
     disk::Disk,
     index::Index,
+    turns::Turns,
     witness::{self, Witness},
 };
 use rustc_hash::FxHashMap;
@@ -93,6 +94,7 @@ pub struct Cache {
     witness: Mutex<Witness>,
     /// Set when the SSD fails: from then on only the hard drive is used.
     broken: AtomicBool,
+    turns: Turns,
     memory: Box<dyn Memory>,
     /// Held while the failure is being written down: until then no write may go on. True once
     /// that is done, in one place or the other.
@@ -331,6 +333,7 @@ impl Cache {
             marks: Mutex::new(Marks { bits: marks, regions }),
             witness: Mutex::new(witness),
             broken: AtomicBool::new(false),
+            turns: Turns::default(),
             memory,
             failing: Mutex::new(false),
             stats: Counters::default(),
@@ -1111,7 +1114,7 @@ impl Disk for Cache {
                 updated.push((line, b));
             }
         }
-        let result = self.hdd.write(offset, data);
+        let result = self.turns.wait(offset, data.len(), || self.hdd.write(offset, data));
         self.stats.written.fetch_add(data.len() as u64, Relaxed);
         let mut fresh = Vec::new();
         {
