@@ -6,4 +6,50 @@ Keep your huge game library on a cheap hard drive and let a small SSD serve the
 blocks you actually use. The first load warms the cache, the next ones run at SSD
 speed. For Windows 11, with no custom kernel driver.
 
-> Status: prototype under construction. Do not use it on data you care about.
+> Status: prototype. Tested hard, but on one hard drive and in a virtual machine.
+> Do not use it on data you have no copy of.
+
+## Use
+
+From a terminal opened as administrator, with `E:` on the hard drive and `C:` on the
+SSD:
+
+    tyrewarmer drives            list the drives and the best cache size for each
+    tyrewarmer attach E: C:      start caching, now and at every boot
+    tyrewarmer status            how much comes from the SSD
+    tyrewarmer check             compare every copy with the hard drive
+    tyrewarmer detach E:         stop, and leave the hard drive as it was
+    tyrewarmer uninstall         detach everything and remove TyreWarmer
+
+Letters and files stay the same. A dedicated SSD is best; on the one Windows runs
+from, at most a quarter can be used.
+
+## How it works
+
+    game -> NTFS -> Microsoft iSCSI initiator -> TyreWarmer -> SSD, or hard drive
+
+A service opens the whole hard drive and presents it to Windows again, on the local
+machine only. It works on blocks: of a 100 GB file, only the parts that are read take
+room on the SSD.
+
+- **Your data is always on the hard drive.** Every write gets there before it is
+  confirmed; the SSD only holds copies. If it dies, nothing is lost.
+- **The hard drive stays a plain NTFS disk**, readable without TyreWarmer.
+- **Old data is never served.** Copies have checksums, and if the drive was used
+  elsewhere the cache starts again from empty.
+
+## Build
+
+    cargo build --release                                     on Windows
+    cargo build --release --target x86_64-pc-windows-gnu      from Linux, with mingw-w64
+
+The engine also builds and is tested on Linux: `cargo test`, and `scripts/torture.sh`
+for random power failures, broken SSDs and concurrent requests.
+
+## Documents (in Italian)
+
+- [Trying it on a real PC](docs/prova.md)
+- [How large the SSD should be](docs/dimensioni.md)
+- [Design, choices and limits](docs/progetto.md)
+
+MIT licence.
