@@ -127,8 +127,11 @@ pub fn uninstall() -> io::Result<()> {
     let s = manager.open_service(NAME, ServiceAccess::ALL_ACCESS).map_err(other)?;
     stop(&s)?;
     s.delete().map_err(other)?;
-    service::release_all_ports();
-    if was_disabled().exists() {
+    let trusted = check_folder().is_ok();
+    if trusted {
+        service::release_all_ports();
+    }
+    if trusted && was_disabled().exists() {
         set_start(&manager.open_service(INITIATOR, ServiceAccess::CHANGE_CONFIG).map_err(other)?, true)?;
     }
     let _ = fs::remove_dir_all(service::data_folder());

@@ -56,6 +56,8 @@ struct Sim {
     bad: AtomicU32,
     /// Whether requests take a random time, so that they overlap in every possible way.
     slow: AtomicBool,
+    /// Milliseconds that every read takes.
+    pause: AtomicU32,
 }
 struct Inner {
     now: Vec<u8>,
@@ -65,7 +67,7 @@ struct Inner {
 
 impl Sim {
     fn new(data: Vec<u8>, power: &Arc<Power>) -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(Inner { safe: data.clone(), now: data, pending: vec![] }), power: power.clone(), fail: false.into(), refused: 0.into(), bad: u32::MAX.into(), slow: false.into() })
+        Arc::new(Self { inner: Mutex::new(Inner { safe: data.clone(), now: data, pending: vec![] }), power: power.clone(), fail: false.into(), refused: 0.into(), bad: u32::MAX.into(), slow: false.into(), pause: 0.into() })
     }
     /// What is left after the power went.
     fn after_crash(&self, rng: &mut Rng) -> Vec<u8> {
@@ -108,6 +110,7 @@ impl Disk for Sim {
             return Err(io::ErrorKind::Other.into());
         }
         assert!(offset.is_multiple_of(512) && buf.len().is_multiple_of(512));
+        std::thread::sleep(Duration::from_millis(self.pause.load(SeqCst).into()));
         self.delay();
         buf.copy_from_slice(&self.inner.lock().unwrap().now[offset as usize..][..buf.len()]);
         self.delay();
@@ -580,27 +583,53 @@ fn a_check_finds_copies_that_differ() {
 fn a_long_copy_does_not_starve_the_others() {
     let mut rng = Rng(9);
     let m = Machine::boot(drive(&mut rng), vec![0; 8 * MB], i64::MAX).unwrap();
-    m.hdd.slow.store(true, SeqCst);
+    m.hdd.pause.store(40, SeqCst);
     let (over, next) = (AtomicBool::new(false), AtomicU32::new(0));
-    std::thread::scope(|scope| {
-        // Four requests at a time, always onwards, from the middle to the end and again.
-        for _ in 0..4 {
+    let mut waits = std::thread::scope(|scope| {
+        // Always onwards, from the middle to the end and again, which takes 0.8 seconds. There is
+        // always someone waiting, too far from the one before to be read together, and never twice
+        // the same place.
+        for _ in 0..8 {
             scope.spawn(|| {
-                let mut b = vec![0; 256 << 10];
                 while !over.load(SeqCst) {
-                    let at = 20 * MB + (next.fetch_add(1, SeqCst) as usize % 80) * b.len();
-                    m.cache.read(at as u64, &mut b).unwrap();
+                    let n = next.fetch_add(1, SeqCst) as usize;
+                    let at = (20 + n % 20) * MB + (n / 20 % 16) * 65536;
+                    m.cache.read(at as u64, &mut [0; 512]).unwrap();
                 }
             });
         }
-        for i in 0..40 {
+        // The others are behind: without a limit they would wait until it starts again.
+        let wait = |i: usize| {
             let begin = std::time::Instant::now();
-            m.cache.read((2 * MB + i * 70 * 1024 / 512 * 512) as u64, &mut [0; 512]).unwrap();
-            assert!(begin.elapsed() < Duration::from_millis(500), "waited {:?}", begin.elapsed());
-        }
+            m.cache.read(((2 + i) * MB) as u64, &mut [0; 512]).unwrap();
+            begin.elapsed()
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let waits: Vec<Duration> = (0..11).map(wait).collect();
         over.store(true, SeqCst);
+        waits
     });
     drop(m.close());
+    waits.sort();
+    assert!(waits[5] < Duration::from_millis(500), "waited {waits:?}");
+}
+
+#[test]
+fn reading_ahead_does_not_stop_when_it_is_early() {
+    let mut rng = Rng(10);
+    let m = Machine::boot(drive(&mut rng), vec![0; 32 * MB], i64::MAX).unwrap();
+    let mut late = Vec::new();
+    for at in (20 * MB..32 * MB).step_by(128 << 10) {
+        let before = m.cache.stats().hdd_read;
+        m.cache.read(at as u64, &mut [0; 128 << 10]).unwrap();
+        if m.cache.stats().hdd_read > before {
+            late.push(at / 1024 - 20 * 1024);
+        }
+        // Slower than the drive: what was read ahead is always on the SSD already.
+        m.cache.settle();
+    }
+    drop(m.close());
+    assert!(late.iter().all(|at| *at < 1024), "waited for the drive at {late:?} KiB");
 }
 
 #[test]

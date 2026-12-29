@@ -52,17 +52,18 @@ const QUIET: Duration = Duration::from_secs(20);
 
 const FILLERS: usize = 4;
 /// Threads that read from the drive, so that it can choose the shortest way between distant places.
-const READERS: usize = 4;
+const READERS: usize = 16;
 /// What is closer than this to a batch being read waits for it to end: the two would be cut in
 /// pieces and mixed, and the drive would jump back and forth.
-const CLOSE: u64 = 4 << 20;
+const CLOSE: u64 = 1 << 20;
 /// Sequential reading that is recognised at the same time.
-const STREAMS: usize = 16;
+const STREAMS: usize = 64;
 /// How far from the expected place a request can be: the system sends them slightly out of order.
 const SLACK: u64 = 512 << 10;
 /// Reading ahead starts after this much, and gets as far as what was read already, up to a limit:
 /// at most half of the work is wasted when a file ends.
 const AHEAD_AFTER: u64 = 128 << 10;
+const MIN_AHEAD: u64 = 1 << 20;
 const MAX_AHEAD: u64 = 4 << 20;
 /// Read from the drive in one go, before looking again at what is more urgent.
 const CHUNK: u64 = 1 << 20;
@@ -326,7 +327,7 @@ impl Cache {
         let regions = (0..MARKS as u32 * 8).filter(|r| marks[*r as usize / 8] >> (r % 8) & 1 == 1);
         let regions = regions.map(|r| (r, Region { active: 0, last: Instant::now() })).collect();
         let cache = Arc::new(Self {
-            state: Mutex::new(State { index, fetches: FxHashMap::default(), writers: FxHashMap::default(), queue: Default::default(), waiting: 0, filling: 0, pending: BTreeMap::new(), requests: 0, head: 0, reading: Vec::new(), ahead_bytes: 0, streams: Default::default(), closing: false }),
+            state: Mutex::new(State { index, fetches: FxHashMap::default(), writers: FxHashMap::default(), queue: Default::default(), waiting: 0, filling: 0, pending: BTreeMap::new(), requests: 0, head: 0, reading: Vec::new(), ahead_bytes: 0, streams: std::array::from_fn(|_| Stream::default()), closing: false }),
             fill_ready: Condvar::new(),
             read_ready: Condvar::new(),
             filled: Condvar::new(),
@@ -524,9 +525,12 @@ impl Cache {
         s.run += end - offset;
         s.next = s.next.max(end);
         s.ahead = s.ahead.max(s.next);
-        let window = s.run.min(MAX_AHEAD);
-        // In large steps, not a bit at a time.
-        if !missed || st.closing || s.run < AHEAD_AFTER || s.ahead >= s.next + window / 2 {
+        let window = s.run.clamp(MIN_AHEAD, MAX_AHEAD);
+        // It starts when the SSD does not have the data. Then it goes on even if what was read ahead
+        // got there already: otherwise the drive would stop until the end of it. In large steps, not
+        // a bit at a time.
+        let going = s.ahead > s.next;
+        if !(missed || going) || st.closing || s.run < AHEAD_AFTER || s.ahead >= s.next + window / 2 {
             return;
         }
         let (from, to) = (s.ahead, (s.next + window).min(self.hdd.len()));

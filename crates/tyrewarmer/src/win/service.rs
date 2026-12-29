@@ -223,6 +223,12 @@ impl Disk for Shared {
 /// Gives the hard drives back to Windows without the service, which cannot start. The files with the
 /// copies are left where they are: who can say if their names are still the ones we wrote.
 pub fn give_back() -> io::Result<()> {
+    if install::check_folder().is_err() {
+        // What is written there may come from anyone: the user has to say which ones.
+        println!("These drives are offline. If you gave one of them to TyreWarmer, bring it online in Disk Management:");
+        Drive::list().iter().filter(|d| d.offline).for_each(|d| println!("  disk {}  {}  {}", d.number, human(d.size), d.model));
+        return Ok(());
+    }
     let config = config::load(&Service::config_path()).map_err(|e| error(format!("cannot read which drives are attached ({e}): bring them online in Disk Management, then try again without config.json in {}", data_folder().display())))?;
     for e in config.disks {
         if let Ok(Some(session)) = initiator::session(&target_name(&e)) {
