@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
-        Arc, Condvar, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -130,7 +130,22 @@ fn settle(e: &Entry, d: &Drive) -> io::Result<()> {
         let (_, room) = waiting_room(&ssd, &*hdd, size)?;
         let (behind, found) = Behind::resume(hdd, room, &e.id, Arc::new(note(e)))?;
         tell(e, &found);
-        let done = behind.stop();
+        // The service has nobody reading this. Whoever waits for the command does.
+        let done = std::thread::scope(|s| {
+            let (over, wait) = mpsc::channel::<()>();
+            let behind = &behind;
+            s.spawn(move || {
+                while let Some(w) = behind.waiting().filter(|w| w.bytes > 0) {
+                    println!("{} {} to go", e.letters(), human(w.bytes));
+                    if wait.recv_timeout(Duration::from_secs(2)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                        break;
+                    }
+                }
+            });
+            let done = behind.stop();
+            drop(over);
+            done
+        });
         behind.close().and(done)
     };
     transfer().map_err(failed)
