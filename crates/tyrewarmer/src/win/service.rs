@@ -135,8 +135,13 @@ fn settle(e: &Entry, d: &Drive) -> io::Result<()> {
             let (over, wait) = mpsc::channel::<()>();
             let behind = &behind;
             s.spawn(move || {
+                let mut told = String::new();
                 while let Some(w) = behind.waiting().filter(|w| w.bytes > 0) {
-                    println!("{} {} to go", e.letters(), human(w.bytes));
+                    let now = human(w.bytes);
+                    if now != told {
+                        println!("{} {now} to go", e.letters());
+                        told = now;
+                    }
                     if wait.recv_timeout(Duration::from_secs(2)) != Err(mpsc::RecvTimeoutError::Timeout) {
                         break;
                     }
