@@ -75,5 +75,7 @@ pub fn save(path: &Path, value: &Config) -> io::Result<()> {
     let mut f = fs::File::create(&new)?;
     io::Write::write_all(&mut f, &serde_json::to_vec_pretty(value)?)?;
     f.sync_all()?;
-    fs::rename(new, path)
+    fs::rename(new, path)?;
+    // The new name too: a drive is taken from Windows only once it is written that we have it.
+    fs::File::options().write(true).open(path)?.sync_all()
 }

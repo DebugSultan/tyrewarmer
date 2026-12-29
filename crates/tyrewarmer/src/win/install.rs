@@ -41,7 +41,7 @@ fn wait(s: &Service, state: ServiceState) -> io::Result<()> {
             return Ok(());
         }
         if now == ServiceState::Stopped {
-            return Err(error(format!("the service does not start: see {}", service::data_folder().join("log.txt").display())));
+            return Err(error("it stopped at once"));
         }
         if Instant::now() > end {
             return Err(error("the service does not respond"));
@@ -68,7 +68,7 @@ pub fn install() -> io::Result<()> {
             if s.query_status().map_err(other)?.current_state == ServiceState::Stopped {
                 s.start::<&OsStr>(&[]).map_err(other)?;
             }
-            return wait(s, ServiceState::Running);
+            return started(s);
         }
         stop(s)?;
     }
@@ -102,8 +102,13 @@ pub fn install() -> io::Result<()> {
     let restart = |ms| ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_millis(ms) };
     s.update_failure_actions(ServiceFailureActions { reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(3600)), reboot_msg: None, command: None, actions: Some(vec![restart(0), restart(1000), restart(5000)]) }).map_err(other)?;
     s.set_failure_actions_on_non_crash_failures(true).map_err(other)?;
+    super::settle();
     s.start::<&OsStr>(&[]).map_err(other)?;
-    wait(&s, ServiceState::Running)
+    started(&s)
+}
+
+fn started(s: &Service) -> io::Result<()> {
+    wait(s, ServiceState::Running).map_err(|e| error(format!("the service does not start: {e}, see {}", service::data_folder().join("log.txt").display())))
 }
 
 /// Remembers that the initiator was disabled before us.

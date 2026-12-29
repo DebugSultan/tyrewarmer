@@ -30,12 +30,22 @@ pub fn reserve(first: u16) -> io::Result<u16> {
         if last == 0 {
             // It may be in use already, by who took it before.
             match listen_on(port) {
-                Ok(_) => return Ok(port),
+                Ok(_) => {
+                    super::settle();
+                    return Ok(port);
+                }
                 Err(_) => release(port),
             }
         }
     }
     check("no local port can be reserved", last.max(1)).map(|()| 0)
+}
+
+/// Whether the port is still reserved. Resetting the network of Windows takes that away.
+pub fn reserved(port: u16) -> bool {
+    let mut token = 0;
+    // SAFETY: the token is valid for the call.
+    unsafe { LookupPersistentTcpPortReservation(port.to_be(), 1, &mut token) == 0 }
 }
 
 pub fn release(port: u16) {

@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{
     fs, io,
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -29,6 +29,8 @@ static FOLDER_IS_OURS: AtomicBool = AtomicBool::new(false);
 const FIRST_PORT: u16 = 32600;
 /// After this long a login that nobody waits for any more has ended.
 const LOGIN_ENDS: Duration = Duration::from_secs(120);
+/// How long to wait for the SSD after the service starts.
+const EARLY: Duration = Duration::from_secs(20);
 /// Times that serving a drive is tried, until it is connected again or the service restarts.
 const ATTEMPTS: u32 = 3;
 /// How long to wait for the programs that look at the disk while it goes away.
@@ -53,6 +55,8 @@ pub fn log(what: impl AsRef<str>) {
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = io::Write::write_all(&mut f, format!("{} {}\r\n", super::now(), what.as_ref()).as_bytes());
+        // What was written just before a power cut is what one wants to read.
+        let _ = f.sync_all();
     }
 }
 
@@ -96,7 +100,8 @@ fn give_back(e: &Entry, d: &Drive, persist: bool) -> io::Result<()> {
 
 impl Served {
     /// Takes the drive from Windows and serves it. `taken` counts how many times that was tried.
-    fn start(entry: &Entry, taken: &mut u32) -> io::Result<Self> {
+    /// If it is `early`, what is missing may still come.
+    fn start(entry: &Entry, taken: &mut u32, early: bool) -> io::Result<Self> {
         let Some(d) = Drive::find(entry) else {
             *taken = 0;
             return Err(error("the hard drive is not connected"));
@@ -111,7 +116,12 @@ impl Served {
         };
         // What it takes first: without it there is no reason to take the drive from who uses it.
         let ssd = || Raw::file(Path::new(&entry.cache)).map_err(|e| error(format!("cannot open {}: {e}", entry.cache)));
-        let ssd = install::start_initiator().and_then(|()| ssd()).map_err(slow)?;
+        let (ssd, listener) = match install::start_initiator().and_then(|()| Ok((ssd()?, port::listen_on(entry.port)?))) {
+            Ok(x) => x,
+            // Given back now, the drive would be used, and the copies would not be good any more.
+            Err(e) if early && d.offline => return Err(e),
+            Err(e) => return Err(slow(e)),
+        };
         if !d.offline {
             if !alone(entry) {
                 return Err(error("Windows has both the drive and the one that was served: restart the computer"));
@@ -120,10 +130,10 @@ impl Served {
             Drive::release(d.number, false, true)?;
         }
         *taken += 1;
-        Self::serve(entry, &d, ssd).map_err(slow)
+        Self::serve(entry, &d, ssd, listener).map_err(slow)
     }
 
-    fn serve(entry: &Entry, d: &Drive, ssd: Raw) -> io::Result<Self> {
+    fn serve(entry: &Entry, d: &Drive, ssd: Raw, listener: TcpListener) -> io::Result<Self> {
         let begin = Instant::now();
         let hdd = Arc::new(Raw::drive(d)?);
         let (cache, start) = Cache::open(hdd.clone(), Arc::new(ssd), &entry.id, Box::new(FailureNote { path: data_folder().join(format!("{}.failed", entry.id)), told: AtomicBool::new(false) }))?;
@@ -135,7 +145,6 @@ impl Served {
         });
         let name = target_name(entry);
         let unit = Unit::new(Box::new(Shared(cache.clone())), d.model.clone(), entry.id.clone());
-        let listener = port::listen_on(entry.port)?;
         let addr = listener.local_addr()?;
         let target = Target::new(name.clone(), unit, secure::is_initiator);
         let server = {
@@ -177,7 +186,6 @@ impl Served {
         initiator::drive_of(self.session, Duration::ZERO)
     }
 
-    /// Unmounts the volumes. Until this succeeds nothing else is touched.
     /// Volumes that can be reached by a letter, with whether their copies survive a restart.
     fn volumes(&self) -> Vec<(Volume, bool)> {
         let (Ok(number), covered) = (self.number(), self.cache.covered()) else { return vec![] };
@@ -197,6 +205,7 @@ impl Served {
         }
     }
 
+    /// Unmounts the volumes. Until this succeeds nothing else is touched.
     fn unmount(&self, force: bool) -> io::Result<()> {
         match self.number() {
             Ok(n) => Drive::release(n, force, false),
@@ -327,8 +336,10 @@ impl Service {
         install::check_folder()?;
         FOLDER_IS_OURS.store(true, SeqCst);
         let config = config::load(&Self::config_path())?;
-        let slots = config.disks.into_iter().map(|entry| Slot { entry, served: None, taken: 0, problem: "starting".into() }).collect();
-        Ok(Arc::new(Self { slots: Mutex::new(slots), leftover: Mutex::new(config.leftover), since: Instant::now(), seen: Mutex::default(), stopping: Mutex::new(false), wake: Condvar::new() }))
+        let slots: Vec<_> = config.disks.into_iter().map(|entry| Slot { entry, served: None, taken: 0, problem: "starting".into() }).collect();
+        // The first drive may take a while: until then, this is the answer.
+        let seen = Mutex::new(slots.iter().map(Slot::status).collect());
+        Ok(Arc::new(Self { slots: Mutex::new(slots), leftover: Mutex::new(config.leftover), since: Instant::now(), seen, stopping: Mutex::new(false), wake: Condvar::new() }))
     }
 
     fn config_path() -> PathBuf {
@@ -362,6 +373,31 @@ impl Service {
         }
     }
 
+    /// Reserves again the ports that are not any more.
+    fn renew_ports(&self, slots: &mut [Slot]) {
+        let mut changed = false;
+        for s in slots.iter_mut().filter(|s| s.served.is_none() && !port::reserved(s.entry.port)) {
+            // If it cannot, the drive will not start either, and will say why.
+            let Ok(port) = port::reserve(s.entry.port) else { continue };
+            let name = target_name(&s.entry);
+            if let Ok(Some(session)) = initiator::session(&name) {
+                // It would go on looking for us at the old one.
+                let _ = initiator::logout(&name, session, Duration::from_secs(10));
+            }
+            log(format!("{}: port {} was not reserved any more, now it is {port}", s.entry.model, s.entry.port));
+            s.entry.port = port;
+            changed = true;
+        }
+        if changed {
+            let _ = self.save(slots).inspect_err(|e| log(format!("cannot save the configuration: {e}")));
+        }
+    }
+
+    /// Whether the computer may still be starting: an external or encrypted SSD can come after us.
+    fn early(&self) -> bool {
+        self.since.elapsed() < EARLY
+    }
+
     /// Serves until [`Service::stop`], then gives everything back in order.
     pub fn run(self: &Arc<Self>) {
         let me = self.clone();
@@ -375,7 +411,8 @@ impl Service {
         while !*stopping {
             drop(stopping);
             self.check();
-            stopping = self.wake.wait_timeout(self.stopping.lock().unwrap(), Duration::from_secs(3)).unwrap().0;
+            let pause = Duration::from_millis(if self.early() { 500 } else { 3000 });
+            stopping = self.wake.wait_timeout(self.stopping.lock().unwrap(), pause).unwrap().0;
         }
         drop(stopping);
         for s in self.slots.lock().unwrap().iter_mut() {
@@ -392,10 +429,12 @@ impl Service {
         self.wake.notify_all();
     }
 
-    /// Starts what is not served yet, looks at the volumes unlocked in the meantime, and notices the drives that went away.
+    /// Starts what is not served yet, looks at the volumes unlocked in the meantime, and notices the
+    /// drives that went away.
     fn check(&self) {
         let mut slots = self.slots.lock().unwrap();
         self.release_ports(&slots);
+        self.renew_ports(&mut slots);
         for s in slots.iter_mut() {
             if s.served.as_ref().is_some_and(|x| !x.hdd.present()) {
                 let served = s.served.take().unwrap();
@@ -408,7 +447,7 @@ impl Service {
             // Every attempt takes the drive away for a moment: not forever, if it never works.
             let enough = s.taken >= ATTEMPTS && Drive::find(&s.entry).is_some_and(|d| !d.offline);
             if s.served.is_none() && !enough {
-                match Served::start(&s.entry, &mut s.taken) {
+                match Served::start(&s.entry, &mut s.taken, self.early()) {
                     Ok(served) => {
                         s.served = Some(served);
                         s.taken = 0;
@@ -486,7 +525,7 @@ impl Service {
         };
         // Written before touching the drive: if the power goes now, the next start takes over.
         slots.push(Slot { entry: entry.clone(), served: None, taken: 0, problem: String::new() });
-        let started = self.save(&slots).and_then(|()| Served::start(&entry, &mut 0));
+        let started = self.save(&slots).and_then(|()| Served::start(&entry, &mut 0, false));
         match started {
             Ok(served) => slots.last_mut().unwrap().served = Some(served),
             Err(e) => {
@@ -527,6 +566,9 @@ impl Service {
         while let Some(i) = slots.iter().position(|s| letter.is_none_or(|l| s.letters().split(' ').any(|x| x.eq_ignore_ascii_case(l.trim_end_matches('\\'))))) {
             let s = &mut slots[i];
             let letters = s.letters();
+            if !force && Drive::find(&s.entry).is_none() {
+                return Err(error(format!("the hard drive {letters} is not connected, and would stay offline. Connect it first or, if it is lost, add --force")));
+            }
             if let Some(served) = s.served.take() {
                 if let Err(e) = served.unmount(force) {
                     s.served = Some(served);

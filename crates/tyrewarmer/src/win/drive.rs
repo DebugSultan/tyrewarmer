@@ -197,7 +197,11 @@ impl Drive {
             ..Default::default()
         };
         ioctl(&f, IOCTL_DISK_SET_DISK_ATTRIBUTES, bytes_of(&wanted), &mut [])?;
-        ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []).map(drop)
+        ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut [])?;
+        if persist {
+            super::settle();
+        }
+        Ok(())
     }
 
     /// Number of the adapter the drive is connected to.

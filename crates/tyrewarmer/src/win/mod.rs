@@ -53,3 +53,17 @@ pub fn paging_files() -> Vec<String> {
 pub fn boot_device() -> Option<String> {
     registry(r"SYSTEM\Setup", "SystemPartition").pop()
 }
+
+/// Writes to the disk what Windows was asked to remember across restarts. On its own it would do it
+/// up to a minute later, and a power cut would leave a drive offline with nobody to bring it back.
+pub fn settle() {
+    let name = wide("SYSTEM");
+    let mut key = HKEY::default();
+    // SAFETY: the name ends with a zero, and the key is closed once.
+    unsafe {
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(name.as_ptr()), None, KEY_QUERY_VALUE, &mut key).is_ok() {
+            let _ = RegFlushKey(key);
+            let _ = RegCloseKey(key);
+        }
+    }
+}
