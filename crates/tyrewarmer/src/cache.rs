@@ -256,7 +256,7 @@ fn read_pages(disk: &dyn Disk, offset: u64, out: &mut [u8]) -> io::Result<()> {
     }
     let start = offset / page * page;
     let len = (offset + out.len() as u64 - start).next_multiple_of(page).min(disk.len() - start);
-    let mut b = Buf::new(len as usize);
+    let mut b = Buf::any(len as usize);
     disk.read(start, &mut b)?;
     out.copy_from_slice(&b[(offset - start) as usize..][..out.len()]);
     Ok(())
@@ -492,7 +492,7 @@ impl Cache {
             let whole = !c.verified || !c.aligned();
             let n = left.windows(2).take_while(|w| w[1].slot == w[0].slot + 1 && w[1].range.start == w[0].range.end && (!w[1].verified || !w[1].aligned()) == whole).count() + 1;
             let (run, rest) = left.split_at(n);
-            runs.push((run, whole.then(|| Buf::new(n * line))));
+            runs.push((run, whole.then(|| Buf::any(n * line))));
             left = rest;
         }
         let mut parts: Vec<(u64, &mut [u8])> = Vec::with_capacity(runs.len());
@@ -552,7 +552,7 @@ impl Cache {
                     if files.len() > MOST_FILES || self.state().closing {
                         return;
                     }
-                    let mut part = Buf::new(STEP.min(len - at) as usize);
+                    let mut part = Buf::any(STEP.min(len - at) as usize);
                     if self.serve(start + at, &mut part, &unseen).is_ok() {
                         volume.files(&mut part, self.line, &mut files);
                     }
@@ -674,7 +674,7 @@ impl Cache {
     /// Reads from the drive for everyone who waits, and queues the lines for the SSD.
     fn fetch(&self, batch: &[Pending]) {
         let at = |p: &Pending| u64::from(p.fetch.first) * self.line;
-        let mut data: Vec<Buf> = batch.iter().map(|p| Buf::new((p.fetch.first..p.fetch.first + p.lines).map(|l| self.line_len(l)).sum())).collect();
+        let mut data: Vec<Buf> = batch.iter().map(|p| Buf::any((p.fetch.first..p.fetch.first + p.lines).map(|l| self.line_len(l)).sum())).collect();
         let mut parts: Vec<(u64, &mut [u8])> = batch.iter().zip(&mut data).map(|(p, d)| (at(p), &mut d[..])).collect();
         let together = self.hdd.read_many(&mut parts).is_ok();
         for (p, mut d) in batch.iter().zip(data) {
@@ -796,8 +796,8 @@ impl Cache {
                 run.iter().map(|l| st.index.peek(*l)).collect()
             };
             let size = self.line as usize;
-            let mut real = Buf::new(run.iter().map(|l| self.line_len(*l)).sum());
-            let mut copies = Buf::new(n * size);
+            let mut real = Buf::any(run.iter().map(|l| self.line_len(*l)).sum());
+            let mut copies = Buf::any(n * size);
             let mut parts: Vec<(u64, &mut [u8])> = held.iter().zip(copies.chunks_mut(size)).filter_map(|(h, b)| Some((self.slot_at(h.as_ref()?.slot), b))).collect();
             let read = self.ssd.read_many(&mut parts).and_then(|()| self.hdd.read(u64::from(*first) * self.line, &mut real));
             let mut st = self.state();
@@ -1135,14 +1135,14 @@ impl Disk for Cache {
         }
         let mut updated: Vec<(u32, Buf)> = Vec::new();
         for (line, old) in old {
-            let mut b = Buf::new(self.line_len(line));
+            let mut b = Buf::any(self.line_len(line));
             let ok = match old {
                 Old::Memory(data, at) => {
                     b.copy_from_slice(&data[at..][..self.line_len(line)]);
                     true
                 }
                 Old::Copy(slot, sum, verified) => {
-                    let mut whole = Buf::new(self.line as usize);
+                    let mut whole = Buf::any(self.line as usize);
                     let ok = self.read_copies(&[Copy { line, slot, sum, verified, at: 0, range: 0..whole.len() }], &mut whole)[0];
                     self.state().index.unpin(slot);
                     let len = b.len();
@@ -1173,7 +1173,7 @@ impl Disk for Cache {
                 let (from, to) = (start.max(offset), (start + self.line_len(line) as u64).min(end));
                 let mut b = match updated.iter().position(|(l, _)| *l == line) {
                     Some(n) => updated.swap_remove(n).1,
-                    None if from == start && to == start + self.line_len(line) as u64 => Buf::new(self.line_len(line)),
+                    None if from == start && to == start + self.line_len(line) as u64 => Buf::any(self.line_len(line)),
                     None => continue,
                 };
                 b[(from - start) as usize..(to - start) as usize].copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);

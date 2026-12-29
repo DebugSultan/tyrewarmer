@@ -527,7 +527,7 @@ impl Target {
                         submit(cmd, None);
                         continue;
                     }
-                    let mut w = Incoming { cmd, buf: Buf::new(cmd.expected as usize), got: len, requests: 0 };
+                    let mut w = Incoming { cmd, buf: Buf::any(cmd.expected as usize), got: len, requests: 0 };
                     read_segment(stream, &mut w.buf[..len as usize])?;
                     self.advance(conn, w, pdu[1] & 0x80 != 0, &mut incoming, &submit)?;
                 }

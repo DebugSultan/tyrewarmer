@@ -129,7 +129,7 @@ impl Unit {
                 if count * SECTOR > u64::from(MAX_TRANSFER) {
                     return INVALID_FIELD;
                 }
-                let mut buf = Buf::new((count * SECTOR) as usize);
+                let mut buf = Buf::any((count * SECTOR) as usize);
                 if count > 0 {
                     if let Err(e) = self.disk.read(first * SECTOR, &mut buf) {
                         return failed_read(&e);
@@ -163,7 +163,7 @@ impl Unit {
                 if first.checked_add(count).is_none_or(|end| end > sectors) {
                     return OUT_OF_RANGE;
                 }
-                let mut buf = Buf::new((count * SECTOR).min(1 << 20) as usize);
+                let mut buf = Buf::any((count * SECTOR).min(1 << 20) as usize);
                 let (mut at, end) = (first * SECTOR, (first + count) * SECTOR);
                 while at < end {
                     let n = (end - at).min(buf.len() as u64) as usize;

@@ -506,7 +506,7 @@ impl Disk for Raw {
             // SAFETY: the data is borrowed for the whole call, and only read.
             return unsafe { self.transfer(Direction::Write, &[(offset, data.as_ptr().cast_mut(), data.len())]) };
         }
-        let mut b = Buf::new(data.len());
+        let mut b = Buf::any(data.len());
         b.copy_from_slice(data);
         self.write(offset, &b)
     }
