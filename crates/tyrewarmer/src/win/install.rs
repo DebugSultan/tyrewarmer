@@ -73,7 +73,7 @@ pub fn install() -> io::Result<()> {
         stop(s)?;
     }
     // The service would do it too, but here the user gets to know what is wrong.
-    secure::folder(&service::data_folder(), secure::READABLE)?;
+    check_folder()?;
     // The part of Windows that talks to us. It starts together with our service, if it may.
     let i = manager.open_service(INITIATOR, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG).map_err(other)?;
     if i.query_config().map_err(other)?.start_type == ServiceStartType::Disabled {
@@ -142,6 +142,24 @@ pub fn uninstall() -> io::Result<()> {
 pub fn initiator_process() -> Option<u32> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
     manager.open_service(INITIATOR, ServiceAccess::QUERY_STATUS).ok()?.query_status().ok()?.process_id
+}
+
+/// Whether what the service relies on is only in the hands of the administrators.
+pub fn check_folder() -> io::Result<()> {
+    secure::folder(&service::data_folder(), secure::READABLE)
+}
+
+/// Whether the service is there to answer, or about to be.
+pub fn running() -> bool {
+    let state = || {
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+        Some(manager.open_service(NAME, ServiceAccess::QUERY_STATUS).ok()?.query_status().ok()?.current_state)
+    };
+    // After a failure Windows starts it again within a few seconds.
+    (0..15).any(|i| {
+        std::thread::sleep(Duration::from_millis(if i == 0 { 0 } else { 100 }));
+        state() == Some(ServiceState::Running)
+    })
 }
 
 pub fn installed() -> bool {

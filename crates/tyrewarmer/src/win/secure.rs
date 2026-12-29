@@ -4,7 +4,10 @@ use super::{error, install, service::log, wide};
 use std::{
     fs, io,
     net::{SocketAddr, TcpStream},
-    os::windows::io::AsRawHandle,
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::Path,
 };
 use windows::{
@@ -14,7 +17,8 @@ use windows::{
         NetworkManagement::IpHelper::*,
         Networking::WinSock::AF_INET,
         Security::{Authorization::*, *},
-        Storage::FileSystem::{CreateDirectoryW, SetFileValidData},
+        Storage::FileSystem::*,
+        System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
@@ -26,8 +30,8 @@ pub const READABLE: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;
 
 /// Creates a folder with these permissions, or sets them if it is there already.
 ///
-/// Anyone may have made it first, to leave in it something that we would trust: in that case it is
-/// refused, and what is inside is not touched.
+/// Anyone may have made it first, to leave in it something that we would trust: if others than the
+/// administrators could write there it is refused, and what is inside is not touched.
 pub fn folder(path: &Path, sddl: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -39,28 +43,49 @@ pub fn folder(path: &Path, sddl: &str) -> io::Result<()> {
         Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
         Err(e) => return Err(e.into()),
     }
-    if fs::symlink_metadata(path)?.is_symlink() || !of_administrators(&name)? {
-        return Err(error(format!("{} was not made by TyreWarmer: remove it or rename it, then try again", path.display())));
+    // Held open, and not to be renamed or deleted, so that it is the same one until the end. If it
+    // is a link, this is the link.
+    let f = fs::OpenOptions::new()
+        .access_mode((READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)?;
+    let kind = f.metadata()?;
+    if !kind.is_dir() || kind.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || !only_administrators_write(&f)? {
+        return Err(error(format!("{} was not made by TyreWarmer, or others can write in it: remove it or rename it, then try again", path.display())));
     }
-    let path = name;
     let (mut owner, mut dacl, mut has, mut default) = (PSID::default(), std::ptr::null_mut(), false.into(), false.into());
     // SAFETY: the owner and the list point inside the descriptor, which outlives the calls.
     unsafe {
         GetSecurityDescriptorOwner(d.0, &mut owner, &mut default)?;
         GetSecurityDescriptorDacl(d.0, &mut has, &mut dacl, &mut default)?;
         let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-        SetNamedSecurityInfoW(PCWSTR(path.as_ptr()), SE_FILE_OBJECT, info, Some(owner), None, Some(dacl), None).ok()?;
+        SetSecurityInfo(HANDLE(f.as_raw_handle()), SE_FILE_OBJECT, info, Some(owner), None, Some(dacl), None).ok()?;
     }
     Ok(())
 }
 
-/// Whether only an administrator, or the system, can have made this.
-fn of_administrators(path: &[u16]) -> io::Result<bool> {
-    let (mut owner, mut d) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
-    // SAFETY: the path is terminated; the owner points inside the descriptor, freed at the end.
+/// Whether nobody but the administrators and the system owns this, or can change it.
+fn only_administrators_write(f: &fs::File) -> io::Result<bool> {
+    let (mut owner, mut dacl, mut d) = (PSID::default(), std::ptr::null_mut(), PSECURITY_DESCRIPTOR::default());
+    // SAFETY: the owner, the list and its entries point inside the descriptor, freed at the end.
+    // Every entry is as long as its kind says, and only allowed and denied ones are looked into.
     unsafe {
-        GetNamedSecurityInfoW(PCWSTR(path.as_ptr()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, &mut d).ok()?;
-        let good = [WinBuiltinAdministratorsSid, WinLocalSystemSid].into_iter().any(|k| IsWellKnownSid(owner, k).as_bool());
+        GetSecurityInfo(HANDLE(f.as_raw_handle()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, Some(&mut owner), None, Some(&mut dacl), None, Some(&mut d)).ok()?;
+        let trusted = |sid| [WinBuiltinAdministratorsSid, WinLocalSystemSid].into_iter().any(|k| IsWellKnownSid(sid, k).as_bool());
+        // Without a list everyone can do everything.
+        let mut good = trusted(owner) && !dacl.is_null();
+        for i in 0..if good { u32::from((*dacl).AceCount) } else { 0 } {
+            let mut entry = std::ptr::null_mut();
+            good &= GetAce(dacl, i, &mut entry).is_ok() && {
+                let e = &*entry.cast::<ACCESS_ALLOWED_ACE>();
+                match u32::from(e.Header.AceType) {
+                    ACCESS_DENIED_ACE_TYPE => true,
+                    ACCESS_ALLOWED_ACE_TYPE => trusted(PSID((&raw const e.SidStart).cast_mut().cast())) || e.Mask & !(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE).0 == 0,
+                    _ => false,
+                }
+            };
+        }
         LocalFree(Some(HLOCAL(d.0)));
         Ok(good)
     }

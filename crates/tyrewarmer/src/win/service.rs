@@ -2,7 +2,7 @@
 
 use super::{
     drive::{self, Drive, Raw, Volume},
-    error, initiator, pipe, port, secure,
+    error, initiator, install, pipe, port, secure,
 };
 use crate::{
     cache::{Cache, Memory, Start},
@@ -220,6 +220,23 @@ impl Disk for Shared {
     }
 }
 
+/// Gives the hard drives back to Windows without the service, which cannot start. The files with the
+/// copies are left where they are: who can say if their names are still the ones we wrote.
+pub fn give_back() -> io::Result<()> {
+    let config = config::load(&Service::config_path()).map_err(|e| error(format!("cannot read which drives are attached ({e}): bring them online in Disk Management, then try again without config.json in {}", data_folder().display())))?;
+    for e in config.disks {
+        if let Ok(Some(session)) = initiator::session(&target_name(&e)) {
+            let _ = initiator::logout(&target_name(&e), session, Duration::from_secs(10));
+        }
+        match Drive::find(&e) {
+            Some(d) => Drive::set_offline(d.number, false, true)?,
+            None => println!("{} is not connected: when it is, bring it online in Disk Management", e.model),
+        }
+        println!("{} works on its own again. This file can be deleted: {}", e.letters, e.cache);
+    }
+    Ok(())
+}
+
 /// When the program is removed. A port that Windows may still connect to stays reserved, which
 /// harms nobody.
 pub fn release_all_ports() {
@@ -248,7 +265,7 @@ pub struct Service {
 
 impl Service {
     pub fn new() -> io::Result<Arc<Self>> {
-        secure::folder(&data_folder(), secure::READABLE)?;
+        install::check_folder()?;
         FOLDER_IS_OURS.store(true, SeqCst);
         let config = config::load(&Self::config_path())?;
         let slots = config.disks.into_iter().map(|entry| Slot { entry, served: None, problem: "starting".into() }).collect();

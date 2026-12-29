@@ -21,7 +21,7 @@ mod cli {
         sizing::{advice, human, parse},
         win::{
             drive::{letters, Drive},
-            error, install, pipe,
+            error, install, pipe, service,
         },
     };
 
@@ -55,7 +55,12 @@ Run it from a terminal opened as administrator.";
                 if !install::installed() {
                     return Err(error("TyreWarmer is not installed"));
                 }
-                ask(&Request::DetachAll { force })?;
+                if force && !install::running() {
+                    // Without its help: the drives must come back in any case.
+                    service::give_back()?;
+                } else {
+                    ask(&Request::DetachAll { force })?;
+                }
                 install::uninstall()?;
                 println!("TyreWarmer was removed");
                 Ok(())
@@ -75,6 +80,10 @@ Run it from a terminal opened as administrator.";
     fn ask(r: &Request) -> io::Result<()> {
         if !install::installed() {
             return Err(error("nothing is attached yet"));
+        }
+        if !install::running() {
+            let why = install::check_folder().err().map_or_else(|| format!("see {}", service::data_folder().join("log.txt").display()), |e| e.to_string());
+            return Err(error(format!("the service is not running: {why}\nTo have the drives back without it: tyrewarmer uninstall --force")));
         }
         match pipe::ask(r, Duration::from_secs(5))? {
             Answer::Done(m) => println!("{m}"),
