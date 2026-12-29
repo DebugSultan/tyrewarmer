@@ -508,6 +508,71 @@ fn what_is_written_again_stays_together_on_the_ssd() {
 }
 
 #[test]
+fn lines_written_in_parts_at_the_same_time_stay_on_the_ssd() {
+    let mut rng = Rng(13);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    let (start, mut seen) = (24 * MB + 4096, vec![0; MB]);
+    // Twice, so that everything is on the SSD.
+    (0..2).for_each(|_| (24..29).for_each(|p| m.cache.read((p * MB) as u64, &mut seen).unwrap()));
+    m.cache.settle();
+    m.hdd.slow.store(true, SeqCst);
+    m.ssd.slow.store(true, SeqCst);
+    // As Windows does: 256 KB pieces that do not begin where our lines do, several at a time.
+    for round in 1..6 {
+        let next = AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| loop {
+                    let n = next.fetch_add(1, SeqCst) as usize;
+                    if n >= 16 {
+                        break;
+                    }
+                    m.cache.write((start + n * (MB >> 2)) as u64, &vec![round * 16 + n as u8; MB >> 2]).unwrap();
+                });
+            }
+        });
+    }
+    m.cache.settle();
+    let before = m.cache.stats().hdd_read;
+    (24..29).for_each(|p| m.cache.read((p * MB) as u64, &mut seen).unwrap());
+    assert_eq!(m.cache.stats().hdd_read - before, 0, "some lines were dropped");
+    m.compare("after writing in parts");
+    drop(m.close());
+}
+
+#[test]
+fn writes_that_overlap_or_fail_leave_no_wrong_copies() {
+    let mut rng = Rng(14);
+    let (hdd, ssd) = warm(&mut rng);
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    let mut seen = vec![0; 4 * 65536];
+    m.hdd.slow.store(true, SeqCst);
+    for round in 0..400 {
+        m.cache.read(24 * MB as u64, &mut seen).unwrap();
+        std::thread::scope(|s| {
+            for n in 0..4 {
+                let (m, mut rng) = (&m, Rng(round * 8 + n));
+                s.spawn(move || {
+                    for _ in 0..3 {
+                        let at = rng.below(500);
+                        let data = vec![rng.next() as u8; 512 * (1 + rng.below((512 - at).min(40)))];
+                        // The drive refuses some, as a failing one does.
+                        m.hdd.fail.store(round % 2 == 1 && rng.below(3) == 0, SeqCst);
+                        let _ = m.cache.write((24 * MB + at * 512) as u64, &data);
+                    }
+                });
+            }
+        });
+        m.hdd.fail.store(false, SeqCst);
+        m.cache.read(24 * MB as u64, &mut seen).unwrap();
+        let real = &m.hdd.inner.lock().unwrap().now[24 * MB..][..seen.len()];
+        assert!(seen == real, "round {round}: a copy is not what the drive has");
+    }
+    drop(m.close());
+}
+
+#[test]
 fn a_mark_is_removed_only_after_everything_it_protects_is_durable() {
     let mut rng = Rng(8);
     let (hdd, ssd) = warm(&mut rng);

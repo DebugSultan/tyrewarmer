@@ -163,10 +163,39 @@ struct Stream {
     used: u64,
 }
 
+#[derive(Default)]
 struct Writers {
     count: u32,
-    /// Two writes overlapped: the order in which they reached the drive is unknown.
-    mixed: bool,
+    /// What they write, or wrote since there was nobody.
+    parts: Vec<(usize, usize)>,
+    /// What the line has at the end is not known.
+    spoiled: bool,
+    around: Around,
+}
+
+/// What a line had before those writing only parts of it, with what they wrote.
+#[derive(Default)]
+enum Around {
+    /// There was no copy.
+    #[default]
+    Unknown,
+    /// Being read by the first of them. The others leave here what they wrote.
+    Coming(Vec<(usize, Vec<u8>)>),
+    Here(Buf),
+}
+
+impl Around {
+    fn put(&mut self, at: usize, part: &[u8]) {
+        match self {
+            Self::Unknown => {}
+            Self::Coming(parts) => parts.push((at, part.to_vec())),
+            Self::Here(line) => line[at..][..part.len()].copy_from_slice(part),
+        }
+    }
+    fn come(&mut self, line: Option<Buf>) {
+        let Self::Coming(parts) = std::mem::replace(self, line.map_or(Self::Unknown, Self::Here)) else { return };
+        parts.iter().for_each(|(at, part)| self.put(*at, part));
+    }
 }
 
 /// Consecutive lines read together.
@@ -1165,17 +1194,19 @@ impl Disk for Cache {
         }
         let end = offset + data.len() as u64;
         let (first, last) = ((offset / self.line) as u32, ((end - 1) / self.line) as u32);
+        // Which bytes of a line are written.
+        let part = |line: u32| {
+            let start = u64::from(line) * self.line;
+            ((offset.max(start) - start) as usize, (end.min(start + self.line_len(line) as u64) - start) as usize)
+        };
         // The old content of the lines written only in part, if there is a copy to keep up to date.
         let mut old: Vec<(u32, Old)> = Vec::new();
         let mut cached = Vec::with_capacity((last - first + 1) as usize);
         {
             let mut st = self.state();
             for line in first..=last {
-                let w = st.writers.entry(line).or_insert(Writers { count: 0, mixed: false });
-                w.count += 1;
-                w.mixed |= w.count > 1;
-                let start = u64::from(line) * self.line;
-                let partial = start < offset || start + self.line_len(line) as u64 > end;
+                let (from, to) = part(line);
+                let partial = to - from < self.line_len(line);
                 let memory = st.fetches.remove(&line).and_then(|f| Some((f.peek()?, f.first)));
                 let copy = if partial && memory.is_none() { st.index.lookup(line, now()) } else { None };
                 cached.push(memory.is_some() || st.index.contains(line));
@@ -1187,9 +1218,18 @@ impl Disk for Cache {
                         old.push((line, Old::Copy(hit.slot, hit.sum, hit.verified)));
                     }
                 }
+                let w = st.writers.entry(line).or_default();
+                w.count += 1;
+                // Two writes at the same time to the same place: either can be the last.
+                w.spoiled |= w.parts.iter().any(|p| from < p.1 && p.0 < to);
+                if !w.spoiled {
+                    w.parts.push((from, to));
+                }
+                if old.last().is_some_and(|o| o.0 == line) {
+                    w.around = Around::Coming(Vec::new());
+                }
             }
         }
-        let mut updated: Vec<(u32, Buf)> = Vec::new();
         for (line, old) in old {
             let mut b = Buf::any(self.line_len(line));
             let ok = match old {
@@ -1206,9 +1246,7 @@ impl Disk for Cache {
                     ok
                 }
             };
-            if ok {
-                updated.push((line, b));
-            }
+            self.state().writers.get_mut(&line).expect("just registered").around.come(ok.then_some(b));
         }
         let result = if self.hdd.sorts() { self.hdd.write(offset, data) } else { self.turns.wait(offset, data.len(), || self.hdd.write(offset, data)) };
         self.stats.written.fetch_add(data.len() as u64, Relaxed);
@@ -1219,18 +1257,23 @@ impl Disk for Cache {
             // to be read again in one go.
             let mut runs: Vec<Vec<(u32, Option<Buf>)>> = Vec::new();
             for line in first..=last {
+                let (from, to) = part(line);
+                let partial = to - from < self.line_len(line);
                 let w = st.writers.get_mut(&line).expect("registered above");
-                w.count -= 1;
-                let alone = !w.mixed;
-                if w.count == 0 {
-                    st.writers.remove(&line);
+                if result.is_err() {
+                    w.spoiled = true;
+                } else if partial {
+                    let at = (u64::from(line) * self.line + from as u64 - offset) as usize;
+                    w.around.put(from, &data[at..][..to - from]);
                 }
-                if result.is_err() || !alone || !cached[(line - first) as usize] || !self.working() {
+                w.count -= 1;
+                if w.count > 0 {
                     continue;
                 }
-                let start = u64::from(line) * self.line;
-                let around = updated.iter().position(|(l, _)| *l == line).map(|n| updated.swap_remove(n).1);
-                if around.is_none() && (start < offset || start + self.line_len(line) as u64 > end) {
+                let w = st.writers.remove(&line).expect("just seen");
+                let around = if let Around::Here(b) = w.around { Some(b) } else { None };
+                let known = if partial { around.is_some() } else { cached[(line - first) as usize] };
+                if w.spoiled || !known || !self.working() {
                     continue;
                 }
                 match runs.last_mut().filter(|r| r[r.len() - 1].0 + 1 == line) {
