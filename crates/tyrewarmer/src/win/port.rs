@@ -22,23 +22,25 @@ fn check(what: &str, code: u32) -> io::Result<()> {
 
 /// Finds a free port, from `first` on, and reserves it until [`release`], across restarts too.
 pub fn reserve(first: u16) -> io::Result<u16> {
-    let mut last = 0;
+    let mut last = Err(error("no local port can be reserved"));
     for port in first..first.saturating_add(100) {
-        let mut token = 0;
-        // SAFETY: the token is valid for the call.
-        last = unsafe { CreatePersistentTcpPortReservation(port.to_be(), 1, &mut token) };
-        if last == 0 {
-            // It may be in use already, by who took it before.
-            match listen_on(port) {
-                Ok(_) => {
-                    super::settle();
-                    return Ok(port);
-                }
-                Err(_) => release(port),
-            }
+        last = reserve_only(port).map(|()| port);
+        if last.is_ok() {
+            break;
         }
     }
-    check("no local port can be reserved", last.max(1)).map(|()| 0)
+    last
+}
+
+/// Reserves this port and no other.
+pub fn reserve_only(port: u16) -> io::Result<()> {
+    let mut token = 0;
+    // SAFETY: the token is valid for the call.
+    check("no local port can be reserved", unsafe { CreatePersistentTcpPortReservation(port.to_be(), 1, &mut token) })?;
+    // It may be in use already, by who took it before.
+    listen_on(port).map(drop).inspect_err(|_| release(port))?;
+    super::settle();
+    Ok(())
 }
 
 /// Whether the port is still reserved. Resetting the network of Windows takes that away.

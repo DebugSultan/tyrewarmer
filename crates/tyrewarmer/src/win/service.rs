@@ -83,9 +83,7 @@ fn alone(e: &Entry) -> bool {
     if !Drive::is_served(e) {
         return true;
     }
-    if let Ok(Some(session)) = initiator::session(&target_name(e)) {
-        let _ = initiator::logout(&target_name(e), session, Duration::from_secs(10));
-    }
+    initiator::end(&target_name(e), Duration::from_secs(10));
     !Drive::is_served(e)
 }
 
@@ -153,10 +151,14 @@ impl Served {
         };
         let helpers = cache.start_workers();
         let connect = || {
-            // After a crash of the service the session is still there, and reconnects on its own.
-            let session = match initiator::session(&name)? {
-                Some(s) => s,
-                None => initiator::login(&name, entry.port)?,
+            // After a crash of the service the session is still there, and reconnects on its own. But
+            // only to the port it knows, and who answers at another one is not us.
+            let found = initiator::sessions(&name)?;
+            let session = match &found[..] {
+                [f] if f.may_reach(entry.port) => f.session,
+                [] => initiator::login(&name, entry.port)?,
+                _ if initiator::end(&name, Duration::from_secs(10)) => initiator::login(&name, entry.port)?,
+                _ => return Err(error("Windows does not let go of an old connection: restart the computer")),
             };
             let number = initiator::drive_of(session, Duration::from_secs(20)).inspect_err(|_| drop(initiator::logout(&name, session, Duration::from_secs(5))))?;
             Ok::<_, io::Error>((session, number))
@@ -307,7 +309,7 @@ pub fn give_all_back() -> io::Result<()> {
 /// harms nobody.
 pub fn release_all_ports() {
     for (target, port) in config::load(&Service::config_path()).map(|c| c.leftover).unwrap_or_default() {
-        if matches!(initiator::session(&target), Ok(None)) {
+        if initiator::sessions(&target).is_ok_and(|s| s.is_empty()) {
             port::release(port);
         }
     }
@@ -360,7 +362,7 @@ impl Service {
         let before = leftover.len();
         leftover.retain(|(target, port)| {
             let used = slots.iter().any(|s| s.entry.port == *port);
-            let gone = !used && matches!(initiator::session(target), Ok(None));
+            let gone = !used && initiator::sessions(target).is_ok_and(|s| !s.iter().any(|f| f.may_reach(*port)));
             if gone {
                 port::release(*port);
             }
@@ -379,14 +381,22 @@ impl Service {
         for s in slots.iter_mut().filter(|s| s.served.is_none() && !port::reserved(s.entry.port)) {
             // If it cannot, the drive will not start either, and will say why.
             let Ok(port) = port::reserve(s.entry.port) else { continue };
-            let name = target_name(&s.entry);
-            if let Ok(Some(session)) = initiator::session(&name) {
-                // It would go on looking for us at the old one.
-                let _ = initiator::logout(&name, session, Duration::from_secs(10));
+            // An old session would go on looking for us at the old one, where now anyone may answer.
+            if port != s.entry.port && !initiator::end(&target_name(&s.entry), Duration::from_secs(10)) {
+                port::release(port);
+                continue;
             }
             log(format!("{}: port {} was not reserved any more, now it is {port}", s.entry.model, s.entry.port));
             s.entry.port = port;
             changed = true;
+        }
+        for (target, port) in self.leftover.lock().unwrap().iter().filter(|(_, port)| !port::reserved(*port)) {
+            if port::reserve_only(*port).is_err() {
+                // Someone else is there: nothing of ours must go on talking to them.
+                for f in initiator::sessions(target).unwrap_or_default().iter().filter(|f| f.reaches(*port)) {
+                    let _ = initiator::logout(target, f.session, Duration::ZERO);
+                }
+            }
         }
         if changed {
             let _ = self.save(slots).inspect_err(|e| log(format!("cannot save the configuration: {e}")));

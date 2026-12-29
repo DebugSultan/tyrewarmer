@@ -54,13 +54,39 @@ fn limited<T: Send + 'static>(call: impl FnOnce() -> io::Result<T> + Send + 'sta
     result.recv_timeout(PATIENCE).unwrap_or_else(|_| Err(error("the iSCSI initiator of Windows does not answer")))
 }
 
-/// The session with a target, if there is one: it outlives a crash of the service.
-pub fn session(target: &str) -> io::Result<Option<Session>> {
-    Ok(sessions()?.into_iter().find(|(name, _)| name == target).map(|(_, s)| s))
+/// A session, which outlives a crash of the service.
+pub struct Found {
+    target: String,
+    pub session: Session,
+    /// Where it is connected: nowhere, while it tries to reconnect.
+    ports: Vec<u16>,
 }
 
-/// Every session, with the name of its target.
-fn sessions() -> io::Result<Vec<(String, Session)>> {
+impl Found {
+    /// Whether it is connected to a port, or may be trying to.
+    pub fn may_reach(&self, port: u16) -> bool {
+        self.ports.is_empty() || self.reaches(port)
+    }
+
+    pub fn reaches(&self, port: u16) -> bool {
+        self.ports.contains(&port)
+    }
+}
+
+/// The sessions with a target.
+pub fn sessions(target: &str) -> io::Result<Vec<Found>> {
+    Ok(all()?.into_iter().filter(|f| f.target == target).collect())
+}
+
+/// Ends every session with a target. True only if it is certain that there are none.
+pub fn end(target: &str, patience: Duration) -> bool {
+    for f in sessions(target).unwrap_or_default() {
+        let _ = logout(target, f.session, patience);
+    }
+    sessions(target).is_ok_and(|left| left.is_empty())
+}
+
+fn all() -> io::Result<Vec<Found>> {
     limited(|| {
         let mut bytes = 0u32;
         loop {
@@ -74,7 +100,11 @@ fn sessions() -> io::Result<Vec<(String, Session)>> {
                         let list = std::slice::from_raw_parts(buffer.as_ptr().cast::<ISCSI_SESSION_INFOW>(), count as usize);
                         // The first name is missing while the session is not connected.
                         let name = |s: &ISCSI_SESSION_INFOW| [s.TargetNodeName, s.TargetName].iter().filter(|n| !n.is_null()).find_map(|n| n.to_string().ok()).unwrap_or_default();
-                        return Ok(list.iter().map(|s| (name(s), s.SessionId)).collect());
+                        let ports = |s: &ISCSI_SESSION_INFOW| match s.Connections.is_null() {
+                            true => Vec::new(),
+                            false => std::slice::from_raw_parts(s.Connections, s.ConnectionCount as usize).iter().map(|c| c.TargetSocket).collect(),
+                        };
+                        return Ok(list.iter().map(|s| Found { target: name(s), session: s.SessionId, ports: ports(s) }).collect());
                     }
                     e if e == ERROR_INSUFFICIENT_BUFFER.0 => bytes = size.max(bytes * 2 + 1024),
                     e => return check("sessions", e).map(|()| Vec::new()),
@@ -86,8 +116,8 @@ fn sessions() -> io::Result<Vec<(String, Session)>> {
 
 /// Drives that belong to a target. When it does not answer, whoever opens them waits a minute.
 pub fn drives() -> Vec<u32> {
-    let all = sessions().unwrap_or_default();
-    all.into_iter().filter_map(|(_, s)| drive_of(s, Duration::ZERO).ok()).collect()
+    let all = all().unwrap_or_default();
+    all.into_iter().filter_map(|f| drive_of(f.session, Duration::ZERO).ok()).collect()
 }
 
 /// Connects to a target.
