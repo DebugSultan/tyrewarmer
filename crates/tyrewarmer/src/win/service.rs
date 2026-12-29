@@ -357,7 +357,7 @@ pub struct Service {
     slots: Mutex<Vec<Slot>>,
     leftover: Mutex<Vec<(String, u16)>>,
     since: Instant,
-    /// How things were the last time nobody was working on the slots.
+    /// The answer while something is being done with the slots: see [`Service::look`].
     seen: Mutex<Vec<DiskStatus>>,
     stopping: Mutex<bool>,
     wake: Condvar,
@@ -376,6 +376,11 @@ impl Service {
 
     fn config_path() -> PathBuf {
         data_folder().join("config.json")
+    }
+
+    /// Remembers how things are, for who asks while the slots are busy.
+    fn look(&self, slots: &[Slot]) {
+        *self.seen.lock().unwrap() = slots.iter().map(Slot::status).collect();
     }
 
     fn save(&self, slots: &[Slot]) -> io::Result<()> {
@@ -477,12 +482,13 @@ impl Service {
         let mut slots = self.slots.lock().unwrap();
         self.release_ports(&slots);
         self.renew_ports(&mut slots);
-        let mut changed = false;
+        let (mut changed, mut news) = (false, false);
         for s in slots.iter_mut() {
             if s.served.as_ref().is_some_and(|x| !x.hdd.present()) {
                 let served = s.served.take().unwrap();
                 log(format!("{}: disconnected", s.entry.model));
                 let _ = served.stop(false, Duration::ZERO);
+                news = true;
             }
             if let Some(served) = &s.served {
                 served.learn();
@@ -498,6 +504,7 @@ impl Service {
                         s.served = Some(served);
                         s.taken = 0;
                         s.problem.clear();
+                        news = true;
                     }
                     Err(e) => {
                         let e = e.to_string();
@@ -505,6 +512,7 @@ impl Service {
                             // Not at every attempt.
                             log(format!("{}: {e}", s.entry.model));
                             s.problem = e;
+                            news = true;
                         }
                         if !s.entry.away && !self.early() && Drive::find(&s.entry).is_none() {
                             s.entry.away = true;
@@ -517,16 +525,18 @@ impl Service {
         if changed {
             let _ = self.save(&slots).inspect_err(|e| log(format!("cannot save the configuration: {e}")));
         }
+        if changed || news {
+            self.look(&slots);
+        }
     }
 
     fn answer(&self, r: Request) -> Answer {
         let done = match r {
             Request::Status => {
-                let mut seen = self.seen.lock().unwrap();
                 if let Ok(slots) = self.slots.try_lock() {
-                    *seen = slots.iter().map(Slot::status).collect();
+                    self.look(&slots);
                 }
-                return Answer::Status(seen.clone());
+                return Answer::Status(self.seen.lock().unwrap().clone());
             }
             Request::Attach { letter, cache, size } => self.attach(&letter, &cache, size),
             Request::Detach { letter, force } => self.detach(Some(&letter), force),
@@ -591,6 +601,7 @@ impl Service {
                 return Err(undo(e));
             }
         }
+        self.look(&slots);
         let least = sizing::advice(entry.size).least;
         let small = if size < least << 30 { format!("\nThat is little for this drive: with less than {least} GB, what one game reads may not fit") } else { String::new() };
         Ok(format!("{} now uses {} of {} as a cache{small}", entry.letters(), human(size), cache))
@@ -641,6 +652,7 @@ impl Service {
             }
             log(format!("{}: detached", s.entry.model));
             slots.remove(i);
+            self.look(&slots);
             self.save(&slots)?;
             done.push(letters);
         }
