@@ -627,12 +627,25 @@ fn what_an_older_cache_left_there_is_not_found() {
     // A new cache was made in the same place of the SSD, and the drive has the same name.
     let power = Arc::new(Power(i64::MAX.into()));
     let (hdd, ssd) = (Sim::new(left.hdd.clone(), &power), Sim::new(left.ssd.clone(), &power));
-    Behind::clear(&*hdd, area(&ssd, &hdd).1, "S1").unwrap();
+    let part = area(&ssd, &hdd).1;
+    // Even if someone made it look newer than anything that will be written.
+    for at in [0, 32768] {
+        let mut state = vec![0; 4096];
+        part.read(at, &mut state).unwrap();
+        state[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        let sum = xxhash_rust::xxh3::xxh3_64(&state[8..]);
+        state[..8].copy_from_slice(&sum.to_le_bytes());
+        part.write(at, &state).unwrap();
+    }
+    Behind::clear(&*part).unwrap();
     left.ssd = ssd.content();
     let pc = Pc::boot(left, i64::MAX).ok().unwrap();
     assert_eq!(pc.found, Found::Nothing);
     pc.behind.hurry(Duration::from_secs(5));
     assert!(pc.hdd.content() == before);
+    pc.behind.write((PART + 9 * MB) as u64, &[5; 512]).unwrap();
+    let pc = Pc::boot(pc.close(true, Duration::ZERO), i64::MAX).ok().unwrap();
+    assert!(matches!(pc.found, Found::Waiting(_)), "what was written after must be found");
 }
 
 #[test]

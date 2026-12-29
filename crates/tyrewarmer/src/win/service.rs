@@ -757,7 +757,7 @@ impl Service {
         cache.lend(Some(from));
         // Written before the first write waits there: if the power goes now, the next start looks.
         let id = s.entry.id.clone();
-        let started = Behind::clear(&*hdd, room.clone(), &id).and_then(|()| {
+        let started = Behind::clear(&*room).and_then(|()| {
             slots[i].entry.fast = Some(size);
             self.save(&slots)?;
             behind.start(room, &id, &cache.encrypted())

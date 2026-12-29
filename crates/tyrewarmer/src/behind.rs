@@ -21,7 +21,8 @@ use crate::{
     witness::{self, Encrypted, Witness},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{hash_map::RandomState, BTreeMap, VecDeque},
+    hash::BuildHasher,
     io,
     ops::Range,
     sync::{
@@ -33,7 +34,7 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
     },
     thread::JoinHandle,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use rustc_hash::FxHashMap;
 use xxhash_rust::xxh3::xxh3_64;
@@ -344,7 +345,8 @@ impl Area {
         }
         let ring = (ssd.len() - RING_AT) / PAGE as u64 * PAGE as u64;
         let owner = xxh3_64(format!("{serial} {} {ring}", hdd.len()).as_bytes());
-        let session = xxh3_64(&SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes()) ^ owner;
+        // Nobody can know it before: the first batch must have it.
+        let session = RandomState::new().hash_one(owner);
         Ok(Self { ssd, ring, owner, session, saved: Mutex::new(0), drive: Mutex::default() })
     }
 
@@ -365,7 +367,7 @@ impl Area {
         let mut b = Buf::new(STATE);
         let (head, prints) = b.split_at_mut(PAGE);
         self.drive.lock().unwrap().save(prints)?;
-        *saved += 1;
+        *saved = saved.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
         let p = tail.unwrap_or_default();
         head[8..16].copy_from_slice(MAGIC);
         for (n, v) in [*saved, self.owner, u64::from(tail.is_some()), p.place, p.number, p.chain, xxh3_64(prints)].iter().enumerate() {
@@ -577,13 +579,12 @@ impl Behind {
         Ok((me, if bytes > 0 { Found::Waiting(bytes) } else { Found::Nothing }))
     }
 
-    /// Makes sure that nothing is found in `ssd`, where there could be anything. To be called before
-    /// it is written anywhere that [`Behind::resume`] should look there.
-    pub fn clear(hdd: &dyn Disk, ssd: Arc<dyn Disk>, serial: &str) -> io::Result<()> {
-        let area = Area::new(ssd, hdd, serial)?;
-        area.load()?;
-        *area.drive.lock().unwrap() = Prints::default();
-        area.save(None)
+    /// Makes sure that nothing is found in `ssd`. There could be anything, even something made on
+    /// purpose by a program that had that part of the SSD before, so it is not even read. To be
+    /// called before it is written anywhere that [`Behind::resume`] should look there.
+    pub fn clear(ssd: &dyn Disk) -> io::Result<()> {
+        ssd.write(0, &Buf::new(SEALS_AT as usize + witness::SEALS))?;
+        ssd.flush()
     }
 
     /// From now on writes wait in `ssd`. What is known of the encrypted partitions must be told.

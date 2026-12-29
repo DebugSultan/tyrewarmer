@@ -143,7 +143,10 @@ pub fn create_cache_file(path: &Path, len: u64) -> io::Result<()> {
     let f = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     let made = f.set_len(len).and_then(|()| {
         // SAFETY: the handle is valid.
-        Ok(unsafe { SetFileValidData(HANDLE(f.as_raw_handle()), len as i64)? })
+        unsafe { SetFileValidData(HANDLE(f.as_raw_handle()), len as i64)? };
+        // The rest has what the deleted files left there, but not where we look for our own.
+        std::io::Write::write_all(&mut &f, &vec![0; len.min(1 << 20) as usize])?;
+        f.sync_all()
     });
     if made.is_err() {
         drop(f);
