@@ -232,3 +232,24 @@ fn stopping_ends_everything() {
     ended.recv_timeout(Duration::from_secs(5)).expect("still serving after the stop");
     assert!(c.receive().is_none());
 }
+
+#[test]
+fn a_disk_that_is_removed_is_not_there_any_more() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let t = Target::ram(NAME, Ram::new(1 << 20));
+    let server = t.clone();
+    std::thread::spawn(move || server.serve(listener));
+    let mut c = Client::normal(addr);
+    let luns = [0xa0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0];
+    c.command(1, 0xc0, &luns, 16, &[]);
+    assert_eq!(c.receive().unwrap().1[..4], [0, 0, 0, 8]);
+    t.remove_disk();
+    c.command(2, 0xc0, &luns, 16, &[]);
+    assert_eq!(c.receive().unwrap().1[..4], [0; 4]);
+    c.command(3, 0xc0, &[0x12, 0, 0, 0, 36, 0], 36, &[]);
+    assert_eq!(c.receive().unwrap().1[0], 0x7f);
+    c.command(4, 0xc0, &read10(0, 1), 512, &[]);
+    let (header, sense) = c.receive().unwrap();
+    assert_eq!((header[3], sense[4] & 0xf, sense[14]), (2, 5, 0x25));
+}

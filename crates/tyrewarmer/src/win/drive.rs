@@ -16,7 +16,10 @@ use windows::{
     core::PCWSTR,
     Win32::{
         Foundation::{ERROR_IO_PENDING, HANDLE},
-        Storage::FileSystem::*,
+        Storage::{
+            FileSystem::*,
+            IscsiDisc::{IOCTL_SCSI_GET_ADDRESS, IOCTL_SCSI_RESCAN_BUS},
+        },
         System::{
             Ioctl::*,
             Threading::CreateEventW,
@@ -147,6 +150,19 @@ impl Drive {
         };
         ioctl(&f, IOCTL_DISK_SET_DISK_ATTRIBUTES, bytes_of(&wanted), &mut [])?;
         ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []).map(drop)
+    }
+
+    /// Number of the adapter the drive is connected to.
+    pub fn adapter(number: u32) -> io::Result<u8> {
+        let mut b = [0; 8];
+        ioctl(&open_device(&path(number), FILE_GENERIC_READ.0)?, IOCTL_SCSI_GET_ADDRESS, &[], &mut b)?;
+        Ok(b[4])
+    }
+
+    /// Makes Windows look at what is connected to an adapter, and notice what is gone.
+    pub fn rescan(adapter: u8) -> io::Result<()> {
+        ioctl(&open_device(&format!(r"\\.\Scsi{adapter}:"), (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0)?, IOCTL_SCSI_RESCAN_BUS, &[], &mut [])?;
+        Ok(())
     }
 
     /// Writes everything out, unmounts the volumes and takes the drive offline. If a volume is in

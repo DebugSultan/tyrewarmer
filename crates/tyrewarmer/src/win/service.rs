@@ -58,6 +58,7 @@ struct Served {
     target: Arc<Target>,
     addr: SocketAddr,
     session: initiator::Session,
+    adapter: Option<u8>,
     server: JoinHandle<()>,
     helpers: Vec<JoinHandle<()>>,
 }
@@ -95,7 +96,7 @@ impl Served {
             Start::Changed => format!("{}: the drive was used without TyreWarmer, starting again from an empty cache", entry.model),
         });
         let name = target_name(entry);
-        let unit = Unit { disk: Box::new(Shared(cache.clone())), product: d.model.clone(), serial: entry.id.clone() };
+        let unit = Unit::new(Box::new(Shared(cache.clone())), d.model.clone(), entry.id.clone());
         let listener = port::listen_on(entry.port)?;
         let addr = listener.local_addr()?;
         let target = Target::new(name.clone(), unit, secure::is_initiator);
@@ -123,7 +124,7 @@ impl Served {
                 return Err(e);
             }
         };
-        let served = Self { entry: entry.clone(), original: d.number, hdd, cache, target, addr, session, server, helpers };
+        let served = Self { entry: entry.clone(), original: d.number, hdd, cache, target, addr, session, adapter: Drive::adapter(number).ok(), server, helpers };
         if Drive::get(number).is_ok_and(|d| d.offline) {
             if let Err(e) = Drive::set_offline(number, false, false) {
                 served.stop(true, PATIENT)?;
@@ -147,9 +148,25 @@ impl Served {
         }
     }
 
-    /// To be called after `unmount`.
+    /// Makes the drive we serve disappear, as if it had been unplugged.
+    fn vanish(&self) {
+        self.target.remove_disk();
+        if let Some(Err(e)) = self.adapter.map(Drive::rescan) {
+            log(format!("{}: Windows does not look again at the drives: {e}", self.entry.model));
+        }
+    }
+
+    /// To be called after `unmount`, unless the hard drive is gone.
     fn stop(self, hdd_present: bool, patience: Duration) -> io::Result<()> {
-        if let Err(e) = initiator::logout(&target_name(&self.entry), self.session, patience) {
+        let name = target_name(&self.entry);
+        let logout = |patience| initiator::logout(&name, self.session, patience);
+        // If a program does not let go, it loses the drive: everything was written already. With the
+        // session left open, Windows would hold every request for a minute, waiting for us.
+        let left = if hdd_present { logout(patience) } else { Err(error("")) }.or_else(|_| {
+            self.vanish();
+            logout(PATIENT)
+        });
+        if let Err(e) = left {
             log(format!("{}: {e}", self.entry.model));
         }
         self.target.stop(self.addr);
@@ -301,7 +318,6 @@ impl Service {
             if s.served.as_ref().is_some_and(|x| !x.hdd.present()) {
                 let served = s.served.take().unwrap();
                 log(format!("{}: disconnected", s.entry.model));
-                let _ = served.unmount(true);
                 let _ = served.stop(false, Duration::ZERO);
             }
             if s.served.is_none() {

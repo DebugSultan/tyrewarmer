@@ -1,5 +1,7 @@
 //! SCSI commands of a direct access disk (SPC-4, SBC-3), for the subset that systems use.
 
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
 use crate::{
     buf::Buf,
     disk::{Disk, SECTOR},
@@ -12,6 +14,7 @@ pub struct Unit {
     pub product: String,
     /// Identifies the disk across restarts.
     pub serial: String,
+    gone: AtomicBool,
 }
 
 pub enum Reply {
@@ -58,10 +61,21 @@ pub fn write_len(cdb: &[u8; 16]) -> Option<u64> {
 }
 
 impl Unit {
+    pub fn new(disk: Box<dyn Disk>, product: String, serial: String) -> Self {
+        Self { disk, product, serial, gone: AtomicBool::new(false) }
+    }
+
+    /// From now on there is no disk here, as if it had been unplugged.
+    pub fn remove(&self) {
+        self.gone.store(true, SeqCst);
+    }
+
     pub fn execute(&self, lun: u64, cdb: &[u8; 16], data: &[u8]) -> Reply {
         let small = |v: Vec<u8>, allocation: u64| Reply::Good(Data::Small(v.into_iter().take(allocation as usize).collect()));
         let sectors = self.disk.len() / SECTOR;
-        match (cdb[0], lun) {
+        let gone = self.gone.load(SeqCst);
+        match (cdb[0], if gone { 1 } else { lun }) {
+            (0xa0, _) if gone => return small(vec![0; 8], be32(&cdb[6..])),
             (0xa0, _) => {
                 let mut v = vec![0; 16];
                 v[3] = 8;

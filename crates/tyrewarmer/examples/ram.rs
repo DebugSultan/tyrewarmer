@@ -38,6 +38,6 @@ fn main() {
     let mb: u64 = args[2].parse().unwrap();
     let delay = Duration::from_micros(args.get(3).map_or(0, |d| d.parse().unwrap()));
     let listener = TcpListener::bind(&args[1]).unwrap();
-    let unit = Unit { disk: Box::new(Slow(Ram::new(mb << 20), delay, args.get(4).is_some())), product: "RAM test".into(), serial: "RAM0001".into() };
+    let unit = Unit::new(Box::new(Slow(Ram::new(mb << 20), delay, args.get(4).is_some())), "RAM test".into(), "RAM0001".into());
     Target::new("iqn.2026-12.tyrewarmer:test".into(), unit, |_| true).serve(listener).unwrap();
 }

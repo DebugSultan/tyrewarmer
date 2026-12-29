@@ -313,7 +313,7 @@ impl Target {
 
     /// A disk that lives in memory, for tests.
     pub fn ram(name: &str, disk: crate::disk::Ram) -> Arc<Self> {
-        Self::new(name.into(), Unit { disk: Box::new(disk), product: "RAM test".into(), serial: "RAM0001".into() }, |_| true)
+        Self::new(name.into(), Unit::new(Box::new(disk), "RAM test".into(), "RAM0001".into()), |_| true)
     }
 
     /// Serves until [`Target::stop`]. When it returns no command is running any more.
@@ -352,6 +352,12 @@ impl Target {
             drop(queue);
         });
         Ok(())
+    }
+
+    /// Lets the initiator find no disk any more, as if it had been unplugged. It has to look again
+    /// to notice.
+    pub fn remove_disk(&self) {
+        self.unit.remove();
     }
 
     /// Makes [`Target::serve`] return. The caller must have detached the disk from the system.
