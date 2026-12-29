@@ -1,0 +1,68 @@
+//! What to serve, and the messages between the command line and the service.
+
+use crate::cache::Stats;
+use serde::{Deserialize, Serialize};
+use std::{fs, io, path::Path};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Config {
+    pub disks: Vec<Entry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Identity of the hard drive: the one in its partition table.
+    pub id: String,
+    pub size: u64,
+    pub model: String,
+    /// Letters it had, to talk about it when it is not there.
+    pub letters: String,
+    /// File on the SSD that holds the copies.
+    pub cache: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Request {
+    /// Letter of a volume of the hard drive, volume for the copies, and their size if not the
+    /// recommended one.
+    Attach { letter: String, cache: String, size: Option<u64> },
+    /// With `force`, even if programs are using the drive.
+    Detach { letter: String, force: bool },
+    DetachAll { force: bool },
+    Status,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Answer {
+    Done(String),
+    Failed(String),
+    Status(Vec<DiskStatus>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskStatus {
+    pub model: String,
+    pub letters: String,
+    pub cache: String,
+    /// Empty if all is well.
+    pub problem: String,
+    pub stats: Option<Stats>,
+}
+
+pub fn load(path: &Path) -> io::Result<Config> {
+    match fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(io::Error::from),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replaces the file in one step: a crash leaves either the old one or the new one.
+pub fn save(path: &Path, value: &Config) -> io::Result<()> {
+    let new = path.with_extension("new");
+    let mut f = fs::File::create(&new)?;
+    io::Write::write_all(&mut f, &serde_json::to_vec_pretty(value)?)?;
+    f.sync_all()?;
+    fs::rename(new, path)
+}

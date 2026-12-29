@@ -20,6 +20,7 @@ use crate::{
 };
 use rustc_hash::FxHashMap;
 use std::{
+    collections::BTreeMap,
     io,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -45,6 +46,25 @@ const MAX_WAITING: u64 = 256 << 20;
 /// How long a region must be quiet before its mark is removed.
 const QUIET: Duration = Duration::from_secs(20);
 
+const FILLERS: usize = 4;
+/// Threads that read from the drive: with a second batch ready, it never waits for us in between.
+const READERS: usize = 2;
+/// Sequential reading that is recognised at the same time.
+const STREAMS: usize = 16;
+/// How far from the expected place a request can be: the system sends them slightly out of order.
+const SLACK: u64 = 512 << 10;
+/// Reading ahead starts after this much, and gets as far as what was read already, up to a limit:
+/// at most half of the work is wasted when a file ends.
+const AHEAD_AFTER: u64 = 128 << 10;
+const MAX_AHEAD: u64 = 4 << 20;
+/// Read from the drive in one go, before looking again at what is more urgent.
+const CHUNK: u64 = 1 << 20;
+/// Who has been waiting for this long goes before everything else: a long copy must not keep the
+/// heads for itself.
+const TOO_LONG: Duration = Duration::from_millis(60);
+/// Most that can be queued to be read ahead, by all streams.
+const MAX_AHEAD_QUEUE: u64 = 16 << 20;
+
 pub struct Cache {
     hdd: Arc<dyn Disk>,
     ssd: Arc<dyn Disk>,
@@ -55,6 +75,7 @@ pub struct Cache {
     state: Mutex<State>,
     fill_ready: Condvar,
     filled: Condvar,
+    read_ready: Condvar,
     marks: Mutex<Marks>,
     witness: Mutex<Witness>,
     /// Set when the SSD fails: from then on only the hard drive is used.
@@ -72,7 +93,39 @@ struct State {
     queue: std::collections::VecDeque<Arc<Fetch>>,
     waiting: u64,
     filling: usize,
+    /// To be read from the drive, by position. The second part of the key tells apart two reads
+    /// of the same line, when it was written in between.
+    pending: BTreeMap<(u32, u64), Pending>,
+    requests: u64,
+    /// Where the heads of the drive should be, as a line.
+    head: u32,
+    /// Batches being read.
+    reading: usize,
+    /// Bytes to be read ahead, waiting or being read.
+    ahead_bytes: u64,
+    streams: [Stream; STREAMS],
     closing: bool,
+}
+
+struct Pending {
+    fetch: Arc<Fetch>,
+    lines: u32,
+    /// Someone is waiting for it.
+    urgent: bool,
+    since: Instant,
+    ahead: bool,
+}
+
+/// Something being read in order.
+#[derive(Clone, Copy, Default)]
+struct Stream {
+    /// Where the next request should start.
+    next: u64,
+    /// Read so far.
+    run: u64,
+    /// Where reading ahead got to.
+    ahead: u64,
+    used: u64,
 }
 
 struct Writers {
@@ -108,9 +161,9 @@ struct Counters {
     damaged: AtomicU64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
-    /// Bytes delivered from the SSD and from memory, and from the hard drive.
+    /// Bytes delivered from the SSD, and from the hard drive.
     pub ssd_read: u64,
     pub hdd_read: u64,
     pub written: u64,
@@ -248,8 +301,9 @@ impl Cache {
         let regions = (0..MARKS as u32 * 8).filter(|r| marks[*r as usize / 8] >> (r % 8) & 1 == 1);
         let regions = regions.map(|r| (r, Region { active: 0, last: Instant::now() })).collect();
         let cache = Arc::new(Self {
-            state: Mutex::new(State { index, fetches: FxHashMap::default(), writers: FxHashMap::default(), queue: Default::default(), waiting: 0, filling: 0, closing: false }),
+            state: Mutex::new(State { index, fetches: FxHashMap::default(), writers: FxHashMap::default(), queue: Default::default(), waiting: 0, filling: 0, pending: BTreeMap::new(), requests: 0, head: 0, reading: 0, ahead_bytes: 0, streams: Default::default(), closing: false }),
             fill_ready: Condvar::new(),
+            read_ready: Condvar::new(),
             filled: Condvar::new(),
             marks: Mutex::new(Marks { bits: marks, regions }),
             witness: Mutex::new(witness),
@@ -314,6 +368,18 @@ impl Cache {
         }
     }
 
+    /// Starts the threads the cache needs. They end after [`Cache::close`].
+    pub fn start_workers(self: &Arc<Self>) -> Vec<std::thread::JoinHandle<()>> {
+        let spawn = |work: fn(&Self)| {
+            let me = self.clone();
+            std::thread::spawn(move || work(&me))
+        };
+        let mut all: Vec<_> = (0..FILLERS).map(|_| spawn(Self::run_filler)).collect();
+        all.extend((0..READERS).map(|_| spawn(Self::run_reader)));
+        all.push(spawn(Self::run_maintenance));
+        all
+    }
+
     pub fn stats(&self) -> Stats {
         let (c, used) = (&self.stats, self.state().index.len() as u64);
         Stats {
@@ -343,29 +409,166 @@ impl Cache {
         self.line.min(self.hdd.len() - u64::from(line) * self.line) as usize
     }
 
-    /// Reads part of a copy into `out`. The slot must be pinned.
-    fn read_slot(&self, slot: u32, line: u32, sum: u64, verified: bool, at: u64, out: &mut [u8]) -> bool {
-        if verified {
-            return match read_pages(&*self.ssd, self.slot_at(slot) + at, out) {
-                Ok(()) => true,
-                Err(_) => {
-                    self.fail();
-                    false
-                }
-            };
+    /// Reads parts of copies into `buf`, all at once. Returns, for each, whether it is good. The
+    /// slots must be pinned.
+    fn read_copies(&self, copies: &[Copy], buf: &mut [u8]) -> Vec<bool> {
+        let line = self.line as usize;
+        // Neighbours on the SSD are read together. Copies never checked since the start must be
+        // read whole, to verify them.
+        let mut runs: Vec<(&[Copy], Option<Buf>)> = Vec::new();
+        let mut left = copies;
+        while let Some(c) = left.first() {
+            let whole = !c.verified || !c.aligned();
+            let n = left.windows(2).take_while(|w| w[1].slot == w[0].slot + 1 && w[1].range.start == w[0].range.end && (!w[1].verified || !w[1].aligned()) == whole).count() + 1;
+            let (run, rest) = left.split_at(n);
+            runs.push((run, whole.then(|| Buf::new(n * line))));
+            left = rest;
         }
-        let mut whole = Buf::new(self.line as usize);
-        if self.ssd.read(self.slot_at(slot), &mut whole).is_err() {
+        let mut parts: Vec<(u64, &mut [u8])> = Vec::with_capacity(runs.len());
+        let (mut rest, mut done) = (&mut *buf, 0);
+        for (run, whole) in &mut runs {
+            let (start, end) = (run[0].range.start, run[run.len() - 1].range.end);
+            let (_, tail) = std::mem::take(&mut rest).split_at_mut(start - done);
+            let (out, tail) = tail.split_at_mut(end - start);
+            (rest, done) = (tail, end);
+            match whole {
+                Some(b) => parts.push((self.slot_at(run[0].slot), &mut b[..])),
+                None => parts.push((self.slot_at(run[0].slot) + run[0].at, out)),
+            }
+        }
+        if self.ssd.read_many(&mut parts).is_err() {
             self.fail();
-            return false;
+            return vec![false; copies.len()];
         }
-        if self.sum(line, &whole) != sum {
-            self.stats.damaged.fetch_add(1, Relaxed);
-            return false;
+        let mut good = Vec::with_capacity(copies.len());
+        let mut verified = Vec::new();
+        for (run, whole) in &runs {
+            for (i, c) in run.iter().enumerate() {
+                let Some(b) = whole else {
+                    good.push(true);
+                    continue;
+                };
+                let data = &b[i * line..][..line];
+                let ok = c.verified || self.sum(c.line, data) == c.sum;
+                if ok {
+                    let len = c.range.len();
+                    buf[c.range.clone()].copy_from_slice(&data[c.at as usize..][..len]);
+                    verified.push((c.slot, c.line));
+                } else {
+                    self.stats.damaged.fetch_add(1, Relaxed);
+                }
+                good.push(ok);
+            }
         }
-        out.copy_from_slice(&whole[at as usize..][..out.len()]);
-        self.state().index.set_verified(slot, line);
-        true
+        if !verified.is_empty() {
+            let mut st = self.state();
+            verified.into_iter().for_each(|(slot, line)| st.index.set_verified(slot, line));
+        }
+        good
+    }
+
+    /// Follows sequential reading, and queues what comes next if it is not on the SSD.
+    fn read_ahead(&self, st: &mut State, offset: u64, end: u64, missed: bool) {
+        let clock = st.streams.iter().map(|s| s.used).max().unwrap_or(0) + 1;
+        let near = |s: &Stream| s.run > 0 && offset <= s.next + SLACK && end + SLACK >= s.next;
+        let i = st.streams.iter().position(near).unwrap_or_else(|| {
+            let oldest = (0..STREAMS).min_by_key(|i| st.streams[*i].used).unwrap_or(0);
+            st.streams[oldest] = Stream { next: offset, ..Stream::default() };
+            oldest
+        });
+        let s = &mut st.streams[i];
+        s.used = clock;
+        s.run += end - offset;
+        s.next = s.next.max(end);
+        s.ahead = s.ahead.max(s.next);
+        let window = s.run.min(MAX_AHEAD);
+        // In large steps, not a bit at a time.
+        if !missed || st.closing || s.run < AHEAD_AFTER || s.ahead >= s.next + window / 2 {
+            return;
+        }
+        let (from, to) = (s.ahead, (s.next + window).min(self.hdd.len()));
+        s.ahead = to;
+        let mut open: Option<(Arc<Fetch>, u32)> = None;
+        for line in (from / self.line) as u32..to.div_ceil(self.line) as u32 {
+            let wanted = !st.index.contains(line) && !st.fetches.contains_key(&line) && !st.writers.contains_key(&line) && st.ahead_bytes < MAX_AHEAD_QUEUE;
+            if !wanted || open.as_ref().is_some_and(|(_, n)| u64::from(*n) * self.line >= CHUNK) {
+                self.request(st, open.take(), true);
+            }
+            if wanted {
+                let (fetch, n) = open.get_or_insert_with(|| (Fetch::new(line), 0));
+                *n += 1;
+                st.fetches.insert(line, fetch.clone());
+                st.ahead_bytes += self.line;
+            }
+        }
+        self.request(st, open, true);
+    }
+
+    /// Queues consecutive lines to be read from the drive.
+    fn request(&self, st: &mut State, lines: Option<(Arc<Fetch>, u32)>, ahead: bool) {
+        let Some((fetch, lines)) = lines else { return };
+        st.requests += 1;
+        st.pending.insert((fetch.first, st.requests), Pending { fetch, lines, urgent: !ahead, since: Instant::now(), ahead });
+        self.read_ready.notify_one();
+    }
+
+    /// Reads from the drive what was requested, until [`Cache::close`].
+    ///
+    /// The heads move in one direction as far as possible, like an elevator: on a hard drive each
+    /// jump costs as much as reading a MiB. What someone is waiting for goes first.
+    fn run_reader(&self) {
+        let mut st = self.state();
+        loop {
+            let onwards = |st: &State, urgent: bool| {
+                let good = |p: &(&(u32, u64), &Pending)| p.1.urgent || !urgent;
+                let next = st.pending.range((st.head, 0)..).find(good).or_else(|| st.pending.iter().find(good));
+                next.map(|(k, _)| *k)
+            };
+            let late = |st: &State| {
+                let oldest = st.pending.iter().filter(|(_, p)| p.urgent).min_by_key(|(_, p)| p.since)?;
+                (oldest.1.since.elapsed() > TOO_LONG).then_some(*oldest.0)
+            };
+            let Some(key) = late(&st).or_else(|| onwards(&st, true)).or_else(|| onwards(&st, false)) else {
+                if st.closing {
+                    return;
+                }
+                st = self.read_ready.wait(st).unwrap();
+                continue;
+            };
+            // With what follows it on the drive, urgent or not.
+            let (mut batch, mut end, mut next) = (Vec::new(), key.0, Some(key));
+            while let Some(p) = next.and_then(|k| st.pending.remove(&k)) {
+                end = p.fetch.first + p.lines;
+                batch.push(p);
+                next = if u64::from(end - key.0) * self.line < CHUNK { st.pending.range((end, 0)..=(end, u64::MAX)).next().map(|(k, _)| *k) } else { None };
+            }
+            st.head = end;
+            st.reading += 1;
+            drop(st);
+            self.fetch(&batch);
+            st = self.state();
+            st.reading -= 1;
+            st.ahead_bytes -= batch.iter().filter(|p| p.ahead).map(|p| u64::from(p.lines) * self.line).sum::<u64>();
+            self.filled.notify_all();
+        }
+    }
+
+    /// Reads from the drive for everyone who waits, and queues the lines for the SSD.
+    fn fetch(&self, batch: &[Pending]) {
+        let at = |p: &Pending| u64::from(p.fetch.first) * self.line;
+        let mut data: Vec<Buf> = batch.iter().map(|p| Buf::new((p.fetch.first..p.fetch.first + p.lines).map(|l| self.line_len(l)).sum())).collect();
+        let mut parts: Vec<(u64, &mut [u8])> = batch.iter().zip(&mut data).map(|(p, d)| (at(p), &mut d[..])).collect();
+        let together = self.hdd.read_many(&mut parts).is_ok();
+        for (p, mut d) in batch.iter().zip(data) {
+            if together || self.hdd.read(at(p), &mut d).is_ok() {
+                let bytes = d.len() as u64;
+                p.fetch.publish(Ok(Arc::new(d)));
+                self.store(p.fetch.clone(), bytes);
+            } else {
+                p.fetch.publish(Err(()));
+                self.state().forget(&p.fetch, p.lines);
+            }
+        }
     }
 
     /// Queues lines in memory to be written to the SSD, or gives up on them.
@@ -382,7 +585,7 @@ impl Cache {
     }
 
     /// Writes to the SSD what [`Cache::store`] queued, until [`Cache::close`].
-    pub fn run_filler(&self) {
+    fn run_filler(&self) {
         let mut st = self.state();
         loop {
             let Some(fetch) = st.queue.pop_front() else {
@@ -462,7 +665,7 @@ impl Cache {
     /// Waits until everything queued is on the SSD.
     pub fn settle(&self) {
         let mut st = self.state();
-        while !st.queue.is_empty() || st.filling > 0 {
+        while !st.queue.is_empty() || st.filling > 0 || !st.pending.is_empty() || st.reading > 0 {
             st = self.filled.wait(st).unwrap();
         }
     }
@@ -591,6 +794,7 @@ impl Cache {
         self.settle();
         self.state().closing = true;
         self.fill_ready.notify_all();
+        self.read_ready.notify_all();
         self.hdd.flush()?;
         if !self.working() {
             self.void();
@@ -604,15 +808,33 @@ impl Cache {
         self.ssd.flush()
     }
 
-    pub fn run_maintenance(&self, stop: &AtomicBool) {
+    fn run_maintenance(&self) {
         let mut last = Instant::now();
-        while !stop.load(Relaxed) {
-            std::thread::sleep(Duration::from_millis(200));
+        while !self.state().closing {
+            std::thread::sleep(Duration::from_millis(100));
             if last.elapsed() > Duration::from_secs(5) {
                 let _ = self.maintain(QUIET);
                 last = Instant::now();
             }
         }
+    }
+}
+
+/// Part of a copy on the SSD to be read into `range` of a buffer.
+struct Copy {
+    line: u32,
+    slot: u32,
+    sum: u64,
+    verified: bool,
+    /// Where the part starts inside of the line.
+    at: u64,
+    range: std::ops::Range<usize>,
+}
+
+impl Copy {
+    /// Whether it can be read straight into the buffer.
+    fn aligned(&self) -> bool {
+        self.at as usize % PAGE == 0 && self.range.len() % PAGE == 0 && self.range.start % PAGE == 0
     }
 }
 
@@ -633,10 +855,8 @@ impl State {
 enum Step {
     /// Copy on the SSD, pinned.
     Copy { slot: u32, sum: u64, verified: bool },
-    /// Being read by someone, or in memory.
-    Shared(Arc<Fetch>),
-    /// To be read by us, on behalf of everyone.
-    Mine(Arc<Fetch>),
+    /// Being read from the drive, or in memory.
+    Fetched(Arc<Fetch>),
     /// Being written: to be read directly and not kept.
     Direct,
 }
@@ -659,22 +879,31 @@ impl Disk for Cache {
         let mut steps = Vec::with_capacity((last - first + 1) as usize);
         {
             let (mut st, now) = (self.state(), now());
-            let mut mine: Option<Arc<Fetch>> = None;
+            let mut new: Option<(Arc<Fetch>, u32)> = None;
             for line in first..=last {
-                let step = if let Some(hit) = st.index.lookup(line, now) {
+                let known = st.index.contains(line) || st.fetches.contains_key(&line) || st.writers.contains_key(&line) || st.closing;
+                if known {
+                    self.request(&mut st, new.take(), false);
+                }
+                steps.push(if let Some(hit) = st.index.lookup(line, now) {
                     Step::Copy { slot: hit.slot, sum: hit.sum, verified: hit.verified }
-                } else if let Some(f) = st.fetches.get(&line) {
-                    Step::Shared(f.clone())
-                } else if st.writers.contains_key(&line) {
+                } else if let Some(f) = st.fetches.get(&line).cloned() {
+                    // If it was only being read ahead, now it is urgent.
+                    st.pending.range_mut((f.first, 0)..=(f.first, u64::MAX)).filter(|(_, p)| Arc::ptr_eq(&p.fetch, &f)).for_each(|(_, p)| p.urgent = true);
+                    Step::Fetched(f)
+                } else if known {
                     Step::Direct
                 } else {
-                    let f = mine.take().unwrap_or_else(|| Fetch::new(line));
+                    let (f, n) = new.get_or_insert_with(|| (Fetch::new(line), 0));
+                    *n += 1;
+                    let f = f.clone();
                     st.fetches.insert(line, f.clone());
-                    Step::Mine(f)
-                };
-                mine = if let Step::Mine(f) = &step { Some(f.clone()) } else { None };
-                steps.push(step);
+                    Step::Fetched(f)
+                });
             }
+            self.request(&mut st, new, false);
+            let missed = steps.iter().any(|s| !matches!(s, Step::Copy { .. }));
+            self.read_ahead(&mut st, offset, end, missed);
         }
         // The part of the request, relative to its start, that falls in lines a..b.
         let part = |a: usize, b: usize| {
@@ -683,61 +912,45 @@ impl Disk for Cache {
             (from.max(offset) - offset) as usize..(to.min(end) - offset) as usize
         };
         let mut failed: Option<io::Error> = None;
-        let mut i = 0;
-        // Our own reads first: others may be waiting for them.
-        while i < steps.len() {
-            let Step::Mine(fetch) = &steps[i] else {
-                i += 1;
-                continue;
-            };
-            let n = steps[i..].iter().take_while(|s| matches!(s, Step::Mine(f) if Arc::ptr_eq(f, fetch))).count();
-            let lines = fetch.first..fetch.first + n as u32;
-            let mut data = Buf::new(lines.clone().map(|l| self.line_len(l)).sum());
-            let range = part(i, i + n);
-            match self.hdd.read(u64::from(fetch.first) * self.line, &mut data) {
-                Ok(()) => {
-                    let data = Arc::new(data);
-                    fetch.publish(Ok(data.clone()));
-                    let skip = offset + range.start as u64 - u64::from(fetch.first) * self.line;
-                    let len = range.len();
-                    buf[range].copy_from_slice(&data[skip as usize..][..len]);
-                    self.stats.hdd_read.fetch_add(len as u64, Relaxed);
-                    self.store(fetch.clone(), data.len() as u64);
-                }
-                Err(_) => {
-                    // A bad sector nearby must not make the good ones unreadable.
-                    fetch.publish(Err(()));
-                    self.state().forget(fetch, n as u32);
-                    failed = self.direct(offset, range, buf).err().or(failed);
+        let copies: Vec<Copy> = steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, step)| {
+                let Step::Copy { slot, sum, verified } = *step else { return None };
+                let (line, range) = (first + i as u32, part(i, i + 1));
+                Some(Copy { line, slot, sum, verified, at: offset + range.start as u64 - u64::from(line) * self.line, range })
+            })
+            .collect();
+        if !copies.is_empty() {
+            let good = self.read_copies(&copies, buf);
+            let mut st = self.state();
+            for (c, good) in copies.iter().zip(&good) {
+                st.index.unpin(c.slot);
+                if !good {
+                    st.index.remove(c.line);
                 }
             }
-            i += n;
+            drop(st);
+            for (c, good) in copies.into_iter().zip(good) {
+                if good {
+                    self.stats.ssd_read.fetch_add(c.range.len() as u64, Relaxed);
+                } else {
+                    failed = self.direct(offset, c.range, buf).err().or(failed);
+                }
+            }
         }
         for (i, step) in steps.iter().enumerate() {
             let range = part(i, i + 1);
-            let line = first + i as u32;
-            let at = offset + range.start as u64 - u64::from(line) * self.line;
             match step {
-                Step::Mine(_) => {}
-                Step::Copy { slot, sum, verified } => {
-                    let ok = self.read_slot(*slot, line, *sum, *verified, at, &mut buf[range.clone()]);
-                    let mut st = self.state();
-                    st.index.unpin(*slot);
-                    if ok {
-                        self.stats.ssd_read.fetch_add(range.len() as u64, Relaxed);
-                    } else {
-                        st.index.remove(line);
-                        drop(st);
-                        failed = self.direct(offset, range, buf).err().or(failed);
-                    }
-                }
-                Step::Shared(fetch) => match fetch.wait() {
+                Step::Copy { .. } => {}
+                Step::Fetched(fetch) => match fetch.wait() {
                     Ok(data) => {
                         let skip = offset + range.start as u64 - u64::from(fetch.first) * self.line;
-                        self.stats.ssd_read.fetch_add(range.len() as u64, Relaxed);
+                        self.stats.hdd_read.fetch_add(range.len() as u64, Relaxed);
                         let len = range.len();
                         buf[range].copy_from_slice(&data[skip as usize..][..len]);
                     }
+                    // A bad sector nearby must not make the good ones unreadable.
                     Err(()) => failed = self.direct(offset, range, buf).err().or(failed),
                 },
                 Step::Direct => failed = self.direct(offset, range, buf).err().or(failed),
@@ -789,8 +1002,11 @@ impl Disk for Cache {
                     true
                 }
                 Old::Copy(slot, sum, verified) => {
-                    let ok = self.read_slot(slot, line, sum, verified, 0, &mut b);
+                    let mut whole = Buf::new(self.line as usize);
+                    let ok = self.read_copies(&[Copy { line, slot, sum, verified, at: 0, range: 0..whole.len() }], &mut whole)[0];
                     self.state().index.unpin(slot);
+                    let len = b.len();
+                    b.copy_from_slice(&whole[..len]);
                     ok
                 }
             };

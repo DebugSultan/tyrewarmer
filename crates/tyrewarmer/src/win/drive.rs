@@ -1,0 +1,357 @@
+//! Physical drives and the volumes on them.
+
+use super::{error, text, wide};
+use crate::{buf::Buf, disk};
+use std::{
+    cell::RefCell,
+    fs::{File, OpenOptions},
+    io, mem,
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
+};
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::{ERROR_IO_PENDING, HANDLE},
+        Storage::FileSystem::*,
+        System::{
+            Ioctl::*,
+            Threading::CreateEventW,
+            IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0_0},
+        },
+    },
+};
+
+#[derive(Debug, Clone)]
+pub struct Drive {
+    pub number: u32,
+    /// Identity in the partition table; the disk we serve has the same as the original.
+    pub id: String,
+    pub model: String,
+    pub size: u64,
+    pub sector: u32,
+    /// `None` if the drive does not say.
+    pub rotates: Option<bool>,
+    pub iscsi: bool,
+    /// Served by TyreWarmer.
+    pub ours: bool,
+    pub offline: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Volume {
+    /// `\\?\Volume{...}`
+    pub name: String,
+    /// `D:`, or empty.
+    pub letter: String,
+    pub drives: Vec<u32>,
+}
+
+fn open_device(path: &str, access: u32) -> io::Result<File> {
+    OpenOptions::new().access_mode(access).share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).open(path)
+}
+
+fn ioctl(file: &File, code: u32, input: &[u8], output: &mut [u8]) -> io::Result<usize> {
+    let mut returned = 0;
+    // SAFETY: both buffers are valid for the lengths given.
+    unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            code,
+            (!input.is_empty()).then_some(input.as_ptr().cast()),
+            input.len() as u32,
+            (!output.is_empty()).then_some(output.as_mut_ptr().cast()),
+            output.len() as u32,
+            Some(&mut returned),
+            None,
+        )?;
+    }
+    Ok(returned as usize)
+}
+
+/// The bytes of a plain structure, to pass to an ioctl.
+fn bytes_of<T: Copy>(v: &T) -> &[u8] {
+    // SAFETY: only used with ioctl input structures, which are plain data.
+    unsafe { std::slice::from_raw_parts((v as *const T).cast(), mem::size_of::<T>()) }
+}
+
+fn query(file: &File, property: STORAGE_PROPERTY_ID, output: &mut [u8]) -> io::Result<usize> {
+    let q = STORAGE_PROPERTY_QUERY { PropertyId: property, QueryType: PropertyStandardQuery, ..Default::default() };
+    ioctl(file, IOCTL_STORAGE_QUERY_PROPERTY, bytes_of(&q), output)
+}
+
+fn le(b: &[u8], at: usize, len: usize) -> u64 {
+    b[at..at + len].iter().rev().fold(0, |v, b| v << 8 | u64::from(*b))
+}
+
+fn path(number: u32) -> String {
+    format!(r"\\.\PhysicalDrive{number}")
+}
+
+impl Drive {
+    pub fn get(number: u32) -> io::Result<Self> {
+        let f = open_device(&path(number), FILE_GENERIC_READ.0)?;
+        let mut d = [0; 1024];
+        let n = query(&f, StorageDeviceProperty, &mut d)?;
+        let field = |at: usize| {
+            let start = le(&d, at, 4) as usize;
+            let s: Vec<u8> = if start == 0 { vec![] } else { d[start.min(n)..n].iter().copied().take_while(|c| *c != 0).collect() };
+            String::from_utf8_lossy(&s).trim().to_string()
+        };
+        // Offsets of VendorId, ProductId and BusType in STORAGE_DEVICE_DESCRIPTOR.
+        let (vendor, product, bus) = (field(12), field(16), le(&d, 28, 4));
+        let mut length = [0; 8];
+        ioctl(&f, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut length)?;
+        let mut alignment = [0; 28];
+        let sector = if query(&f, StorageAccessAlignmentProperty, &mut alignment).is_ok() { le(&alignment, 16, 4) as u32 } else { 512 };
+        let mut seek = [0; 12];
+        let rotates = query(&f, StorageDeviceSeekPenaltyProperty, &mut seek).ok().map(|_| seek[8] != 0);
+        let mut attributes = [0; 16];
+        let offline = ioctl(&f, IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], &mut attributes).is_ok() && le(&attributes, 8, 8) & DISK_ATTRIBUTE_OFFLINE != 0;
+        let mut layout = [0; 16384];
+        let id = match ioctl(&f, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut layout) {
+            // PartitionStyle, then either the MBR signature or the GPT disk identifier.
+            Ok(_) if le(&layout, 0, 4) == 0 && le(&layout, 8, 4) != 0 => format!("mbr-{:08x}", le(&layout, 8, 4)),
+            Ok(_) if le(&layout, 0, 4) == 1 => format!("gpt-{:016x}{:016x}", le(&layout, 8, 8), le(&layout, 16, 8)),
+            _ => String::new(),
+        };
+        Ok(Self { number, id, ours: vendor == "TyreWarm", model: format!("{vendor} {product}").trim().to_string(), size: le(&length, 0, 8), sector, rotates, iscsi: bus == BusTypeiScsi.0 as u64, offline })
+    }
+
+    pub fn list() -> Vec<Self> {
+        (0..64).filter_map(|n| Self::get(n).ok()).collect()
+    }
+
+    /// The original drive with this identity, never the one we serve.
+    pub fn find(id: &str, size: u64) -> Option<Self> {
+        Self::list().into_iter().find(|d| d.id == id && d.size == size && !d.ours)
+    }
+
+    /// Hides the drive from the system, or gives it back. Kept across restarts if `persist`.
+    pub fn set_offline(number: u32, offline: bool, persist: bool) -> io::Result<()> {
+        let f = open_device(&path(number), (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0)?;
+        let wanted = SET_DISK_ATTRIBUTES {
+            Version: mem::size_of::<SET_DISK_ATTRIBUTES>() as u32,
+            Persist: u8::from(persist),
+            Attributes: if offline { DISK_ATTRIBUTE_OFFLINE } else { 0 },
+            // A disk that appears offline is often read-only too.
+            AttributesMask: DISK_ATTRIBUTE_OFFLINE | if offline { 0 } else { DISK_ATTRIBUTE_READ_ONLY },
+            ..Default::default()
+        };
+        ioctl(&f, IOCTL_DISK_SET_DISK_ATTRIBUTES, bytes_of(&wanted), &mut [])?;
+        ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []).map(drop)
+    }
+
+    /// Writes everything out, unmounts the volumes and takes the drive offline. If a volume is in
+    /// use it fails, unless `force`: then the programs using it get errors.
+    pub fn release(number: u32, force: bool, persist: bool) -> io::Result<()> {
+        let mut held = Vec::new();
+        for v in Volume::list().into_iter().filter(|v| v.drives.contains(&number)) {
+            let name = if v.letter.is_empty() { "a volume without letter" } else { &v.letter };
+            let f = open_device(&v.name, (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0)?;
+            let locked = (0..10).any(|i| {
+                std::thread::sleep(std::time::Duration::from_millis(if i == 0 { 0 } else { 200 }));
+                ioctl(&f, FSCTL_LOCK_VOLUME, &[], &mut []).is_ok()
+            });
+            if !locked {
+                if !force {
+                    return Err(error(format!("{name} is in use: close the programs that have files open there")));
+                }
+                f.sync_all()?;
+            }
+            ioctl(&f, FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
+            held.push(f);
+        }
+        // The volumes stay locked until the drive is gone, so that nothing mounts them again.
+        Self::set_offline(number, true, persist)
+    }
+}
+
+impl Volume {
+    pub fn list() -> Vec<Self> {
+        let mut out = Vec::new();
+        let mut name = [0u16; 64];
+        // SAFETY: plain enumeration, the handle is closed at the end.
+        unsafe {
+            let Ok(find) = FindFirstVolumeW(&mut name) else { return out };
+            loop {
+                out.extend(Self::get(text(&name).trim_end_matches('\\')));
+                if FindNextVolumeW(find, &mut name).is_err() {
+                    break;
+                }
+            }
+            let _ = FindVolumeClose(find);
+        }
+        out
+    }
+
+    fn get(name: &str) -> Option<Self> {
+        let f = open_device(name, 0).ok()?;
+        let mut b = [0; 1024];
+        ioctl(&f, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut b).ok()?;
+        // Extents of 24 bytes after an 8 byte header, each starting with the drive number.
+        let drives = (0..(le(&b, 0, 4) as usize).min(40)).map(|i| le(&b, 8 + i * 24, 4) as u32).collect();
+        let (mut paths, mut len, root) = ([0u16; 1024], 0, wide(format!("{name}\\")));
+        // SAFETY: `root` is terminated and `paths` is as long as stated.
+        let ok = unsafe { GetVolumePathNamesForVolumeNameW(PCWSTR(root.as_ptr()), Some(&mut paths), &mut len).is_ok() };
+        let first = if ok { text(&paths) } else { String::new() };
+        let letter = if first.len() == 3 && first.ends_with(":\\") { first[..2].to_uppercase() } else { String::new() };
+        Some(Self { name: name.to_string(), letter, drives })
+    }
+
+    /// Name in the kernel, like `\Device\HarddiskVolume1`.
+    pub fn device(&self) -> Option<String> {
+        let (name, mut target) = (wide(self.name.trim_start_matches(r"\\?\")), [0u16; 512]);
+        // SAFETY: `name` is terminated.
+        (unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) } > 0).then(|| text(&target))
+    }
+
+    pub fn with_letter(letter: &str) -> io::Result<Self> {
+        let letter = format!("{}:", letter.trim_end_matches(['\\', ':']).to_uppercase());
+        Self::list().into_iter().find(|v| !v.letter.is_empty() && v.letter == letter).ok_or_else(|| error(format!("there is no volume {letter}")))
+    }
+}
+
+/// Letters of the volumes on a drive, like `D: E:`.
+pub fn letters(number: u32) -> String {
+    let mut l: Vec<String> = Volume::list().into_iter().filter(|v| v.drives.contains(&number) && !v.letter.is_empty()).map(|v| v.letter).collect();
+    l.sort();
+    l.join(" ")
+}
+
+/// Unbuffered access to a drive or a file, from many threads.
+pub struct Raw {
+    len: u64,
+    /// For reads and writes, which all proceed at the same time.
+    data: File,
+    /// For everything else.
+    control: File,
+}
+
+// The event each request is waited with: every thread keeps its own.
+thread_local!(static EVENTS: RefCell<Vec<OwnedHandle>> = const { RefCell::new(Vec::new()) });
+
+/// Most requests of one thread at the same time.
+const AT_ONCE: usize = 64;
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Read,
+    Write,
+}
+
+impl Raw {
+    pub fn drive(d: &Drive) -> io::Result<Self> {
+        Self::open(Path::new(&path(d.number)), d.size)
+    }
+
+    pub fn file(p: &Path) -> io::Result<Self> {
+        Self::open(p, std::fs::metadata(p)?.len())
+    }
+
+    fn open(p: &Path, len: u64) -> io::Result<Self> {
+        let open = |flags: FILE_FLAGS_AND_ATTRIBUTES| OpenOptions::new().read(true).write(true).share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).custom_flags(flags.0).open(p);
+        Ok(Self { len, data: open(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED)?, control: open(FILE_FLAG_NO_BUFFERING)? })
+    }
+
+    /// Whether the drive still answers.
+    pub fn present(&self) -> bool {
+        ioctl(&self.control, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut [0; 8]).is_ok()
+    }
+
+    /// Moves all the parts, at the same time. Returns when none is in progress any more.
+    ///
+    /// # Safety
+    /// Each part must be valid for its length, for reads or writes according to the direction.
+    unsafe fn transfer(&self, direction: Direction, parts: &[(u64, *mut u8, usize)]) -> io::Result<()> {
+        EVENTS.with_borrow_mut(|events| {
+            for parts in parts.chunks(AT_ONCE) {
+                while events.len() < parts.len() {
+                    // SAFETY: a new event, owned from here on.
+                    events.push(unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0) });
+                }
+                let handle = HANDLE(self.data.as_raw_handle());
+                let mut requests: Vec<OVERLAPPED> = parts.iter().zip(&*events).map(|((offset, ..), e)| {
+                    let mut o = OVERLAPPED { hEvent: HANDLE(e.as_raw_handle()), ..Default::default() };
+                    o.Anonymous.Anonymous = OVERLAPPED_0_0 { Offset: *offset as u32, OffsetHigh: (*offset >> 32) as u32 };
+                    o
+                }).collect();
+                let mut result: io::Result<()> = Ok(());
+                let mut started = 0;
+                for ((_, data, len), o) in parts.iter().zip(&mut requests) {
+                    // SAFETY: data and request stay where they are until waited for, below.
+                    let r = unsafe {
+                        match direction {
+                            Direction::Read => ReadFile(handle, Some(std::slice::from_raw_parts_mut(*data, *len)), None, Some(o)),
+                            Direction::Write => WriteFile(handle, Some(std::slice::from_raw_parts(*data, *len)), None, Some(o)),
+                        }
+                    };
+                    match r {
+                        Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => {
+                            result = Err(e.into());
+                            break;
+                        }
+                        _ => started += 1,
+                    }
+                }
+                for ((_, _, len), o) in parts.iter().zip(&requests).take(started) {
+                    let mut moved = 0;
+                    // SAFETY: the request was started and is waited for once.
+                    match unsafe { GetOverlappedResult(handle, o, &mut moved, true) } {
+                        Ok(()) if moved as usize == *len => {}
+                        Ok(()) => result = Err(io::ErrorKind::UnexpectedEof.into()),
+                        Err(e) => result = Err(e.into()),
+                    }
+                }
+                result?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl disk::Disk for Raw {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_many(&mut [(offset, buf)])
+    }
+    fn read_many(&self, parts: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        let parts: Vec<_> = parts.iter_mut().map(|(offset, b)| (*offset, b.as_mut_ptr(), b.len())).collect();
+        // SAFETY: the buffers are borrowed for the whole call, and for us alone.
+        unsafe { self.transfer(Direction::Read, &parts) }
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        if data.as_ptr() as usize % 512 == 0 {
+            // SAFETY: the data is borrowed for the whole call, and only read.
+            return unsafe { self.transfer(Direction::Write, &[(offset, data.as_ptr().cast_mut(), data.len())]) };
+        }
+        let mut b = Buf::new(data.len());
+        b.copy_from_slice(data);
+        self.write(offset, &b)
+    }
+    fn flush(&self) -> io::Result<()> {
+        self.control.sync_all()
+    }
+}
+
+/// Free bytes and total bytes of the volume that contains `p`.
+pub fn space(p: &str) -> io::Result<(u64, u64)> {
+    let (p, mut free, mut total) = (wide(p), 0, 0);
+    // SAFETY: `p` is terminated.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(p.as_ptr()), None, Some(&mut total), Some(&mut free))? };
+    Ok((free, total))
+}
+
+pub fn file_system(root: &str) -> String {
+    let (root, mut name) = (wide(root), [0u16; 32]);
+    // SAFETY: `root` is terminated.
+    match unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut name)) } {
+        Ok(()) => text(&name),
+        Err(_) => String::new(),
+    }
+}

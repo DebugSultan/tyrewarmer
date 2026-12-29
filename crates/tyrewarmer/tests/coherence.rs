@@ -171,7 +171,7 @@ struct Machine {
     ssd: Arc<Sim>,
     cache: Arc<Cache>,
     start: Start,
-    fillers: Vec<std::thread::JoinHandle<()>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Machine {
@@ -180,24 +180,19 @@ impl Machine {
         let (hdd, ssd) = (Sim::new(hdd, &power), Sim::new(ssd, &power));
         power.0.store(requests, SeqCst);
         let (cache, start) = Cache::open(hdd.clone(), ssd.clone(), "S1")?;
-        let fillers = (0..2)
-            .map(|_| {
-                let c = cache.clone();
-                std::thread::spawn(move || c.run_filler())
-            })
-            .collect();
-        Ok(Self { hdd, ssd, cache, start, fillers })
+        let workers = cache.start_workers();
+        Ok(Self { hdd, ssd, cache, start, workers })
     }
     fn close(self) -> (Vec<u8>, Vec<u8>) {
         self.cache.close().unwrap();
-        self.fillers.into_iter().for_each(|f| f.join().unwrap());
+        self.workers.into_iter().for_each(|w| w.join().unwrap());
         (self.hdd.content(), self.ssd.content())
     }
     fn crash(self, rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
         self.hdd.power.0.store(0, SeqCst);
         let left = (self.hdd.after_crash(rng), self.ssd.after_crash(rng));
         let _ = self.cache.close();
-        self.fillers.into_iter().for_each(|f| f.join().unwrap());
+        self.workers.into_iter().for_each(|w| w.join().unwrap());
         left
     }
     /// Reads the whole drive through the cache and compares it with the drive itself.
@@ -517,5 +512,32 @@ fn a_bad_sector_does_not_spread() {
         m.cache.read(line + at, &mut b).unwrap();
         assert!(b == m.hdd.content()[(line + at) as usize..][..4096]);
     }
+    drop(m.close());
+}
+
+#[test]
+fn a_long_copy_does_not_starve_the_others() {
+    let mut rng = Rng(9);
+    let m = Machine::boot(drive(&mut rng), vec![0; 8 * MB], i64::MAX).unwrap();
+    m.hdd.slow.store(true, SeqCst);
+    let (over, next) = (AtomicBool::new(false), AtomicU32::new(0));
+    std::thread::scope(|scope| {
+        // Four requests at a time, always onwards, from the middle to the end and again.
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut b = vec![0; 256 << 10];
+                while !over.load(SeqCst) {
+                    let at = 20 * MB + (next.fetch_add(1, SeqCst) as usize % 80) * b.len();
+                    m.cache.read(at as u64, &mut b).unwrap();
+                }
+            });
+        }
+        for i in 0..40 {
+            let begin = std::time::Instant::now();
+            m.cache.read((2 * MB + i * 70 * 1024 / 512 * 512) as u64, &mut [0; 512]).unwrap();
+            assert!(begin.elapsed() < Duration::from_millis(500), "waited {:?}", begin.elapsed());
+        }
+        over.store(true, SeqCst);
+    });
     drop(m.close());
 }

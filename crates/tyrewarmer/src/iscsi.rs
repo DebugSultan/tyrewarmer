@@ -319,7 +319,7 @@ impl Target {
     /// Serves until [`Target::stop`]. When it returns no command is running any more.
     pub fn serve(self: &Arc<Self>, listener: TcpListener) -> io::Result<()> {
         let (queue, tasks) = crossbeam_channel::unbounded::<Task>();
-        std::thread::scope(|scope| {
+        std::thread::scope(move |scope| {
             for _ in 0..WORKERS {
                 let tasks = tasks.clone();
                 scope.spawn(move || {
@@ -348,6 +348,8 @@ impl Target {
             if let Some(conn) = self.session.lock().unwrap().take() {
                 conn.end();
             }
+            // The workers go on until nobody can give them work.
+            drop(queue);
         });
         Ok(())
     }

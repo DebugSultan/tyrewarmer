@@ -1,0 +1,439 @@
+//! The service: keeps the drives attached, from the start of Windows to its shutdown.
+
+use super::{
+    drive::{self, Drive, Raw, Volume},
+    error, initiator, pipe, secure,
+};
+use crate::{
+    cache::{Cache, Start},
+    config::{self, Answer, Config, DiskStatus, Entry, Request},
+    disk::Disk,
+    iscsi::Target,
+    scsi::Unit,
+    sizing::{self, human},
+};
+use std::{
+    fs, io,
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+const FIRST_PORT: u16 = 32600;
+/// Left free on the volume of the copies, so that Windows and programs do not suffer.
+const SPARE: u64 = 10 << 30;
+const MIN_CACHE: u64 = 1 << 30;
+
+pub fn data_folder() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("TyreWarmer")
+}
+
+pub fn log(what: impl AsRef<str>) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _one = LOCK.lock();
+    let path = data_folder().join("log.txt");
+    if fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = fs::rename(&path, path.with_extension("old.txt"));
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = io::Write::write_all(&mut f, format!("{} {}\r\n", super::now(), what.as_ref()).as_bytes());
+    }
+}
+
+/// A drive being served from the cache.
+struct Served {
+    entry: Entry,
+    original: u32,
+    hdd: Arc<Raw>,
+    cache: Arc<Cache>,
+    target: Arc<Target>,
+    addr: SocketAddr,
+    session: initiator::Session,
+    server: JoinHandle<()>,
+    helpers: Vec<JoinHandle<()>>,
+}
+
+fn target_name(e: &Entry) -> String {
+    format!("iqn.2026-12.tyrewarmer:{}", e.id)
+}
+
+impl Served {
+    fn start(entry: &Entry) -> io::Result<Self> {
+        let d = Drive::find(&entry.id, entry.size).ok_or_else(|| error("the hard drive is not connected"))?;
+        if !d.offline {
+            // Kept across restarts, so that at the next one Windows does not touch it before us.
+            Drive::release(d.number, false, true)?;
+        }
+        let started = Self::serve(entry, &d);
+        if started.is_err() {
+            // Better a slow drive than none.
+            if let Err(e) = Drive::set_offline(d.number, false, false) {
+                log(format!("{}: cannot give the drive back: {e}", entry.model));
+            }
+        }
+        started
+    }
+
+    fn serve(entry: &Entry, d: &Drive) -> io::Result<Self> {
+        let begin = Instant::now();
+        let hdd = Arc::new(Raw::drive(d)?);
+        let ssd = Raw::file(Path::new(&entry.cache)).map_err(|e| error(format!("cannot open {}: {e}", entry.cache)))?;
+        let (cache, start) = Cache::open(hdd.clone(), Arc::new(ssd), &entry.id)?;
+        log(match start {
+            Start::New => format!("{}: new cache", entry.model),
+            Start::Kept { lines, clean } => format!("{}: {lines} copies kept{}", entry.model, if clean { "" } else { ", after an interruption" }),
+            Start::Changed => format!("{}: the drive was used without TyreWarmer, starting again from an empty cache", entry.model),
+        });
+        let name = target_name(entry);
+        let unit = Unit { disk: Box::new(Shared(cache.clone())), product: d.model.clone(), serial: entry.id.clone() };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, entry.port))?;
+        let addr = listener.local_addr()?;
+        let target = Target::new(name.clone(), unit, secure::is_initiator);
+        let server = {
+            let target = target.clone();
+            std::thread::spawn(move || drop(target.serve(listener)))
+        };
+        let helpers = cache.start_workers();
+        let connect = || {
+            // After a crash of the service the session is still there, and reconnects on its own.
+            let session = match initiator::session(&name)? {
+                Some(s) => s,
+                None => initiator::login(&name, entry.port)?,
+            };
+            let number = initiator::drive_of(session, Duration::from_secs(20)).inspect_err(|_| drop(initiator::logout(&name, session)))?;
+            Ok::<_, io::Error>((session, number))
+        };
+        let (session, number) = match connect() {
+            Ok(x) => x,
+            Err(e) => {
+                target.stop(addr);
+                let _ = server.join();
+                let _ = cache.close();
+                helpers.into_iter().for_each(|h| drop(h.join()));
+                return Err(e);
+            }
+        };
+        let served = Self { entry: entry.clone(), original: d.number, hdd, cache, target, addr, session, server, helpers };
+        if Drive::get(number).is_ok_and(|d| d.offline) {
+            if let Err(e) = Drive::set_offline(number, false, false) {
+                served.stop(true)?;
+                return Err(e);
+            }
+        }
+        log(format!("{}: served as drive {number} after {} ms", entry.model, begin.elapsed().as_millis()));
+        Ok(served)
+    }
+
+    fn number(&self) -> io::Result<u32> {
+        initiator::drive_of(self.session, Duration::ZERO)
+    }
+
+    /// Unmounts the volumes. Until this succeeds nothing else is touched.
+    fn unmount(&self, force: bool) -> io::Result<()> {
+        match self.number() {
+            Ok(n) => Drive::release(n, force, false),
+            // Already gone.
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// To be called after `unmount`.
+    fn stop(self, hdd_present: bool) -> io::Result<()> {
+        if let Err(e) = initiator::logout(&target_name(&self.entry), self.session) {
+            log(format!("{}: {e}", self.entry.model));
+        }
+        self.target.stop(self.addr);
+        let _ = self.server.join();
+        let closed = self.cache.close();
+        self.helpers.into_iter().for_each(|h| drop(h.join()));
+        if hdd_present { closed } else { Ok(()) }
+    }
+}
+
+struct Shared(Arc<Cache>);
+impl Disk for Shared {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.read(offset, buf)
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write(offset, data)
+    }
+    fn flush(&self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+struct Slot {
+    entry: Entry,
+    served: Option<Served>,
+    problem: String,
+}
+
+pub struct Service {
+    slots: Mutex<Vec<Slot>>,
+    /// How things were the last time nobody was working on the slots.
+    seen: Mutex<Vec<DiskStatus>>,
+    stopping: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Service {
+    pub fn new() -> io::Result<Arc<Self>> {
+        secure::folder(&data_folder(), secure::READABLE)?;
+        let config = config::load(&Self::config_path())?;
+        let slots = config.disks.into_iter().map(|entry| Slot { entry, served: None, problem: "starting".into() }).collect();
+        Ok(Arc::new(Self { slots: Mutex::new(slots), seen: Mutex::default(), stopping: Mutex::new(false), wake: Condvar::new() }))
+    }
+
+    fn config_path() -> PathBuf {
+        data_folder().join("config.json")
+    }
+
+    fn save(slots: &[Slot]) -> io::Result<()> {
+        config::save(&Self::config_path(), &Config { disks: slots.iter().map(|s| s.entry.clone()).collect() })
+    }
+
+    /// Serves until [`Service::stop`], then gives everything back in order.
+    pub fn run(self: &Arc<Self>) {
+        let me = self.clone();
+        // Not joined: it waits for a client that may never come.
+        std::thread::spawn(move || {
+            if let Err(e) = pipe::serve(|r| me.answer(r)) {
+                log(format!("commands are not available: {e}"));
+            }
+        });
+        let mut stopping = self.stopping.lock().unwrap();
+        while !*stopping {
+            drop(stopping);
+            self.check();
+            stopping = self.wake.wait_timeout(self.stopping.lock().unwrap(), Duration::from_secs(3)).unwrap().0;
+        }
+        drop(stopping);
+        for s in self.slots.lock().unwrap().iter_mut() {
+            if let Some(served) = s.served.take() {
+                // Programs are gone by now, or the user asked to stop the service.
+                let r = served.unmount(true).and_then(|()| served.stop(true));
+                log(format!("{}: closed{}", s.entry.model, r.err().map_or(String::new(), |e| format!(" with a problem: {e}"))));
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        *self.stopping.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    /// Starts what is not served yet, and notices the drives that went away.
+    fn check(&self) {
+        for s in self.slots.lock().unwrap().iter_mut() {
+            if s.served.as_ref().is_some_and(|x| !x.hdd.present()) {
+                let served = s.served.take().unwrap();
+                log(format!("{}: disconnected", s.entry.model));
+                let _ = served.unmount(true);
+                let _ = served.stop(false);
+            }
+            if s.served.is_none() {
+                match Served::start(&s.entry) {
+                    Ok(served) => {
+                        s.served = Some(served);
+                        s.problem.clear();
+                    }
+                    Err(e) => {
+                        let e = e.to_string();
+                        if e != s.problem {
+                            // Not at every attempt.
+                            log(format!("{}: {e}", s.entry.model));
+                            s.problem = e;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn answer(&self, r: Request) -> Answer {
+        let done = match r {
+            Request::Status => {
+                let mut seen = self.seen.lock().unwrap();
+                if let Ok(slots) = self.slots.try_lock() {
+                    *seen = slots.iter().map(Slot::status).collect();
+                }
+                return Answer::Status(seen.clone());
+            }
+            Request::Attach { letter, cache, size } => self.attach(&letter, &cache, size),
+            Request::Detach { letter, force } => self.detach(Some(&letter), force),
+            Request::DetachAll { force } => self.detach(None, force),
+        };
+        match done {
+            Ok(m) => Answer::Done(m),
+            Err(e) => Answer::Failed(e.to_string()),
+        }
+    }
+
+    fn attach(&self, letter: &str, cache: &str, size: Option<u64>) -> io::Result<String> {
+        let mut slots = self.slots.lock().unwrap();
+        let number = one_drive(&Volume::with_letter(letter)?)?;
+        let d = Drive::get(number)?;
+        if d.ours {
+            return Err(error(format!("{letter} already uses TyreWarmer")));
+        }
+        let refuse = |why: &str| Err(error(format!("{letter} cannot be used: {why}")));
+        if system_drives()?.contains(&number) {
+            return refuse("Windows starts from that drive or keeps its paging file there");
+        }
+        if d.iscsi {
+            return refuse("it is a network disk");
+        }
+        if d.id.is_empty() {
+            return refuse("it has no partition table");
+        }
+        if d.sector != 512 {
+            return refuse("its sectors are not of 512 bytes");
+        }
+        if d.rotates == Some(false) {
+            return refuse("it is already an SSD");
+        }
+        if slots.iter().any(|s| s.entry.id == d.id) || Drive::list().iter().filter(|x| x.id == d.id).count() > 1 {
+            return refuse("another drive has the same identity, like a clone would");
+        }
+        let (path, size) = place_cache(number, d.size, cache, size)?.for_drive(&d.id);
+        secure::create_cache_file(&path, size)?;
+        let port = (FIRST_PORT..).find(|p| slots.iter().all(|s| s.entry.port != *p) && TcpListener::bind((Ipv4Addr::LOCALHOST, *p)).is_ok()).ok_or_else(|| error("no free port"))?;
+        let entry = Entry { id: d.id, size: d.size, model: d.model, letters: drive::letters(number), cache: path.display().to_string(), port };
+        let undo = |e: io::Error| {
+            let _ = fs::remove_file(&path);
+            e
+        };
+        // Written before touching the drive: if the power goes now, the next start takes over.
+        slots.push(Slot { entry: entry.clone(), served: None, problem: String::new() });
+        let started = Self::save(&slots).and_then(|()| Served::start(&entry));
+        match started {
+            Ok(served) => slots.last_mut().unwrap().served = Some(served),
+            Err(e) => {
+                slots.pop();
+                let _ = Self::save(&slots);
+                if let Some(d) = Drive::find(&entry.id, entry.size) {
+                    let _ = Drive::set_offline(d.number, false, true);
+                }
+                return Err(undo(e));
+            }
+        }
+        Ok(format!("{} now uses {} of {} as a cache", entry.letters, human(size), cache))
+    }
+
+    fn detach(&self, letter: Option<&str>, force: bool) -> io::Result<String> {
+        let mut slots = self.slots.lock().unwrap();
+        let mut done = Vec::new();
+        while let Some(i) = slots.iter().position(|s| letter.is_none_or(|l| s.letters().split(' ').any(|x| x.eq_ignore_ascii_case(l.trim_end_matches('\\'))))) {
+            let s = &mut slots[i];
+            let letters = s.letters();
+            if let Some(served) = s.served.take() {
+                if let Err(e) = served.unmount(force) {
+                    s.served = Some(served);
+                    return Err(e);
+                }
+                let original = served.original;
+                served.stop(true)?;
+                Drive::set_offline(original, false, true)?;
+            } else if let Some(d) = Drive::find(&s.entry.id, s.entry.size) {
+                Drive::set_offline(d.number, false, true)?;
+            }
+            let _ = fs::remove_file(&s.entry.cache);
+            if let Some(folder) = Path::new(&s.entry.cache).parent() {
+                let _ = fs::remove_dir(folder); // only if empty
+            }
+            log(format!("{}: detached", s.entry.model));
+            slots.remove(i);
+            Self::save(&slots)?;
+            done.push(letters);
+        }
+        match (done.is_empty(), letter) {
+            (true, Some(l)) => Err(error(format!("{l} does not use TyreWarmer"))),
+            (true, None) => Ok("nothing was attached".into()),
+            _ => Ok(format!("{} works on its own again", done.join(" "))),
+        }
+    }
+}
+
+impl Slot {
+    fn letters(&self) -> String {
+        let now = self.served.as_ref().and_then(|s| s.number().ok()).map(drive::letters).unwrap_or_default();
+        if now.is_empty() { self.entry.letters.clone() } else { now }
+    }
+    fn status(&self) -> DiskStatus {
+        DiskStatus { model: self.entry.model.clone(), letters: self.letters(), cache: self.entry.cache.clone(), problem: self.problem.clone(), stats: self.served.as_ref().map(|s| s.cache.stats()) }
+    }
+}
+
+fn one_drive(v: &Volume) -> io::Result<u32> {
+    match v.drives[..] {
+        [n] => Ok(n),
+        _ => Err(error(format!("{} spans several drives", v.letter))),
+    }
+}
+
+/// Drives Windows cannot do without.
+fn system_drives() -> io::Result<Vec<u32>> {
+    let volumes = Volume::list();
+    let mut letters = vec![std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())];
+    letters.extend(super::paging_files().iter().filter_map(|p| p.trim_start_matches(r"\??\").get(..2).map(str::to_string)));
+    let boot = super::boot_device();
+    let found: Vec<u32> = volumes.iter().filter(|v| letters.iter().any(|l| l.eq_ignore_ascii_case(&v.letter)) || boot.is_some() && v.device() == boot).flat_map(|v| v.drives.clone()).collect();
+    if found.is_empty() {
+        return Err(error("cannot tell which drive Windows runs from"));
+    }
+    Ok(found)
+}
+
+struct Place {
+    folder: PathBuf,
+    size: u64,
+}
+
+impl Place {
+    fn for_drive(self, id: &str) -> (PathBuf, u64) {
+        (self.folder.join(format!("{id}.cache")), self.size)
+    }
+}
+
+/// Checks where the copies would go, and how much room they get.
+fn place_cache(hdd: u32, hdd_size: u64, letter: &str, size: Option<u64>) -> io::Result<Place> {
+    let v = Volume::with_letter(letter)?;
+    let ssd = Drive::get(one_drive(&v)?)?;
+    let refuse = |why: String| Err(error(format!("{} cannot hold the cache: {why}", v.letter)));
+    if ssd.number == hdd {
+        return refuse("it is on the hard drive itself".into());
+    }
+    if ssd.ours || ssd.iscsi {
+        return refuse("it is not on an SSD of this computer".into());
+    }
+    if ssd.rotates == Some(true) {
+        return refuse("it is on a hard drive, not on an SSD".into());
+    }
+    let root = format!(r"{}\", v.letter);
+    if drive::file_system(&root) != "NTFS" {
+        return refuse("it is not formatted as NTFS".into());
+    }
+    let (free, _) = drive::space(&root)?;
+    let system = system_drives()?.contains(&ssd.number);
+    // On an SSD of its own there is nothing else to leave room for.
+    let mut most = free.saturating_sub(if system { SPARE } else { SPARE / 40 });
+    let mut why = format!("{} are free", human(free));
+    if system && sizing::most_on_system_disk(ssd.size) < most {
+        most = sizing::most_on_system_disk(ssd.size);
+        why = format!("Windows runs from that SSD, and at most a quarter of its {} may be used", human(ssd.size));
+    }
+    let wanted = size.unwrap_or_else(|| sizing::recommended(hdd_size).min(most)) >> 20 << 20;
+    if wanted > most {
+        return refuse(format!("{} are too many: {why}", human(wanted)));
+    }
+    if wanted < MIN_CACHE {
+        return refuse(format!("{} are too few: {why}", human(wanted)));
+    }
+    Ok(Place { folder: PathBuf::from(root).join("TyreWarmer"), size: wanted })
+}

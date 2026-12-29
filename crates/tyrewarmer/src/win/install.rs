@@ -1,0 +1,169 @@
+//! Installation, and the dialogue with the service manager of Windows.
+
+use super::{error, secure, service, service::log};
+use std::{
+    ffi::{OsStr, OsString},
+    fs, io,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use windows_service::{
+    define_windows_service,
+    service::*,
+    service_control_handler::{self, ServiceControlHandlerResult},
+    service_dispatcher,
+    service_manager::{ServiceManager, ServiceManagerAccess},
+};
+
+const NAME: &str = "TyreWarmer";
+const INITIATOR: &str = "MSiSCSI";
+/// What closing may take: the writes still in the memory of Windows go to a slow drive.
+const PATIENCE: Duration = Duration::from_secs(180);
+
+fn other(e: windows_service::Error) -> io::Error {
+    match e {
+        windows_service::Error::Winapi(e) if e.raw_os_error() == Some(5) => error("run this command as administrator"),
+        windows_service::Error::Winapi(e) => e,
+        e => error(e.to_string()),
+    }
+}
+
+fn program() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into())).join(NAME).join("tyrewarmer.exe")
+}
+
+fn wait(s: &Service, state: ServiceState) -> io::Result<()> {
+    let end = Instant::now() + PATIENCE;
+    while s.query_status().map_err(other)?.current_state != state {
+        if Instant::now() > end {
+            return Err(error("the service does not respond"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn stop(s: &Service) -> io::Result<()> {
+    if s.query_status().map_err(other)?.current_state != ServiceState::Stopped {
+        let _ = s.stop();
+        wait(s, ServiceState::Stopped)?;
+    }
+    Ok(())
+}
+
+/// Installs or updates the service, and starts it.
+pub fn install() -> io::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE).map_err(other)?;
+    let (me, target) = (std::env::current_exe()?, program());
+    let old = manager.open_service(NAME, ServiceAccess::ALL_ACCESS).ok();
+    if let Some(s) = &old {
+        if me == target || fs::read(&me)? == fs::read(&target).unwrap_or_default() {
+            if s.query_status().map_err(other)?.current_state == ServiceState::Stopped {
+                s.start::<&OsStr>(&[]).map_err(other)?;
+            }
+            return wait(s, ServiceState::Running);
+        }
+        stop(s)?;
+    }
+    // The part of Windows that talks to us.
+    let i = manager.open_service(INITIATOR, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START).map_err(other)?;
+    if i.query_config().map_err(other)?.start_type != ServiceStartType::AutoStart {
+        start_with_windows(&i)?;
+    }
+    if me != target {
+        secure::folder(target.parent().unwrap(), secure::READABLE)?;
+        fs::copy(&me, &target)?;
+    }
+    let info = ServiceInfo {
+        name: NAME.into(),
+        display_name: NAME.into(),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: target,
+        launch_arguments: vec!["service".into()],
+        dependencies: vec![ServiceDependency::Service(INITIATOR.into())],
+        account_name: None,
+        account_password: None,
+    };
+    let s = match old {
+        Some(s) => s,
+        None => manager.create_service(&info, ServiceAccess::ALL_ACCESS).map_err(other)?,
+    };
+    s.set_description("Keeps the most used parts of a hard drive on an SSD.").map_err(other)?;
+    s.set_preshutdown_timeout(PATIENCE).map_err(other)?;
+    let restart = |ms| ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_millis(ms) };
+    s.update_failure_actions(ServiceFailureActions { reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(3600)), reboot_msg: None, command: None, actions: Some(vec![restart(0), restart(1000), restart(5000)]) }).map_err(other)?;
+    s.set_failure_actions_on_non_crash_failures(true).map_err(other)?;
+    s.start::<&OsStr>(&[]).map_err(other)?;
+    wait(&s, ServiceState::Running)
+}
+
+fn start_with_windows(s: &Service) -> io::Result<()> {
+    use windows::{core::PCWSTR, Win32::System::Services::*};
+    // SAFETY: the handle is valid, and what is null is left as it is.
+    Ok(unsafe { ChangeServiceConfigW(SC_HANDLE(s.raw_handle() as _), ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), SERVICE_AUTO_START, SERVICE_ERROR(SERVICE_NO_CHANGE), PCWSTR::null(), PCWSTR::null(), None, PCWSTR::null(), PCWSTR::null(), PCWSTR::null(), PCWSTR::null())? })
+}
+
+/// To be called with no drive attached.
+pub fn uninstall() -> io::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(other)?;
+    let s = manager.open_service(NAME, ServiceAccess::ALL_ACCESS).map_err(other)?;
+    stop(&s)?;
+    s.delete().map_err(other)?;
+    let _ = fs::remove_dir_all(service::data_folder());
+    if std::env::current_exe()? != program() {
+        let _ = fs::remove_dir_all(program().parent().unwrap());
+    }
+    Ok(())
+}
+
+/// Process of the service part of the iSCSI initiator.
+pub fn initiator_process() -> Option<u32> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
+    manager.open_service(INITIATOR, ServiceAccess::QUERY_STATUS).ok()?.query_status().ok()?.process_id
+}
+
+pub fn installed() -> bool {
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).is_ok_and(|m| m.open_service(NAME, ServiceAccess::QUERY_STATUS).is_ok())
+}
+
+define_windows_service!(entry_point, service_main);
+
+/// Called by Windows, never by the user.
+pub fn dispatch() -> io::Result<()> {
+    service_dispatcher::start(NAME, entry_point).map_err(other)
+}
+
+fn service_main(_: Vec<OsString>) {
+    std::panic::set_hook(Box::new(|p| log(format!("internal error: {p}"))));
+    if let Err(e) = run() {
+        log(format!("stopped: {e}"));
+        std::process::exit(1); // so that Windows starts it again
+    }
+}
+
+fn run() -> io::Result<()> {
+    let service = service::Service::new()?;
+    let handle = {
+        let service = service.clone();
+        service_control_handler::register(NAME, move |c| match c {
+            ServiceControl::Stop | ServiceControl::Preshutdown => {
+                service.stop();
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        })
+        .map_err(other)?
+    };
+    let report = |state, accept, hint| {
+        let _ = handle.set_service_status(ServiceStatus { service_type: ServiceType::OWN_PROCESS, current_state: state, controls_accepted: accept, exit_code: ServiceExitCode::Win32(0), checkpoint: 0, wait_hint: hint, process_id: None });
+    };
+    report(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN, Duration::ZERO);
+    log("started");
+    service.run();
+    log("stopped");
+    report(ServiceState::Stopped, ServiceControlAccept::empty(), Duration::ZERO);
+    Ok(())
+}

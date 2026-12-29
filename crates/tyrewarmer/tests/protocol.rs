@@ -211,3 +211,24 @@ fn a_full_queue_is_served_and_its_tags_can_be_reused_at_once() {
         assert_eq!(c.receive().expect("tag reused after the reply").1, [19; 512]);
     }
 }
+
+#[test]
+fn stopping_ends_everything() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let target = Target::ram(NAME, Ram::new(16 << 20));
+    let (done, ended) = std::sync::mpsc::channel();
+    {
+        let target = target.clone();
+        std::thread::spawn(move || {
+            target.serve(listener).unwrap();
+            done.send(()).unwrap();
+        });
+    }
+    let mut c = Client::normal(addr);
+    c.command(1, 0xc0, &read10(0, 1), 512, &[]);
+    assert!(c.receive().is_some());
+    target.stop(addr);
+    ended.recv_timeout(Duration::from_secs(5)).expect("still serving after the stop");
+    assert!(c.receive().is_none());
+}

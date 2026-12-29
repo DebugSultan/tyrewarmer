@@ -5,8 +5,12 @@
 
 pub mod buf;
 pub mod cache;
+pub mod config;
 pub mod disk;
 pub mod index;
 pub mod iscsi;
 pub mod scsi;
+pub mod sizing;
 pub mod witness;
+#[cfg(windows)]
+pub mod win;

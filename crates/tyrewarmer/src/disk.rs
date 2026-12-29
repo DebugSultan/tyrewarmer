@@ -9,6 +9,10 @@ pub trait Disk: Send + Sync {
     fn len(&self) -> u64;
     fn read(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()>;
+    /// Several reads at once. If one fails, the content of all the buffers is undefined.
+    fn read_many(&self, parts: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        parts.iter_mut().try_for_each(|(offset, buf)| self.read(*offset, buf))
+    }
     /// Makes every completed write durable.
     fn flush(&self) -> io::Result<()>;
 }
