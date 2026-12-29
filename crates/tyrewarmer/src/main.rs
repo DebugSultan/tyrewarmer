@@ -109,7 +109,7 @@ Run it from a terminal opened as administrator.";
         println!("  written  {}", human(s.written));
         println!("  copied   {} to the SSD, {} skipped", human(s.stored), human(s.skipped));
         if !d.forgotten.is_empty() {
-            println!("  note     {} starts from empty at every restart: it is encrypted and was never unlocked here, or it is not NTFS", d.forgotten);
+            println!("  note     {} starts from empty at every restart: it is not NTFS, it is a logical partition, or it is encrypted and was never unlocked here", d.forgotten);
         }
         if s.damaged > 0 {
             println!("  {} copies were damaged on the SSD and were read again from the hard drive", s.damaged);
