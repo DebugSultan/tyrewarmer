@@ -150,7 +150,7 @@ impl Disk for Sim {
 fn record(attributes: &[Vec<u8>]) -> [u8; 1024] {
     let mut r = [0; 1024];
     r[..4].copy_from_slice(b"FILE");
-    (r[4], r[6], r[20]) = (48, 3, 56);
+    (r[4], r[6], r[20], r[22]) = (48, 3, 56, 1);
     let mut at = 56;
     for a in attributes {
         r[at..at + a.len()].copy_from_slice(a);
@@ -871,6 +871,43 @@ fn reading_ahead_does_not_stop_when_it_is_early() {
     }
     drop(m.close());
     assert!(late.iter().all(|at| *at < 1024), "waited for the drive at {late:?} KiB");
+}
+
+#[test]
+fn reading_ahead_stops_where_the_file_ends() {
+    const K64: usize = 64 << 10;
+    let mut d = drive(&mut Rng(11));
+    // One of 512 KiB, one of 2 MiB in three pieces, and one that was deleted. In clusters of 4 KiB.
+    let mut deleted = record(&[content(0, 512 << 10, &[(128, 6400)])]);
+    deleted[22] = 0;
+    let files = [record(&[content(0, 512 << 10, &[(128, 5120)])]), record(&[content(0, 2 * MB as u64, &[(240, 5632), (240, 240), (32, 240)])]), deleted];
+    for (n, r) in files.iter().enumerate() {
+        d[PART + MB + (20 + n) * 1024..][..1024].copy_from_slice(r);
+    }
+    let m = Machine::boot(d, vec![0; 32 * MB], i64::MAX).unwrap();
+    while !m.workers.last().unwrap().is_finished() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(m.cache.stats().hdd_read, 0, "what we read for ourselves is not counted");
+    let from_drive = |at: usize| {
+        let before = m.cache.stats().hdd_read;
+        m.cache.read(at as u64, &mut [0; K64]).unwrap();
+        m.cache.settle();
+        m.cache.stats().hdd_read > before
+    };
+    // The beginning of a small file brings the rest, and nothing more.
+    let small = PART + 20 * MB;
+    assert!(from_drive(small));
+    assert!((1..8).all(|n| !from_drive(small + n * K64)));
+    assert!(from_drive(small + 8 * K64));
+    // Of the first piece of the large one, up to its end.
+    let large = PART + 22 * MB;
+    assert!((0..15).filter(|n| from_drive(large + n * K64)).count() <= 1);
+    assert!(from_drive(large + 960 * 1024));
+    // Of the deleted one, only what is read.
+    let gone = PART + 25 * MB;
+    assert!(from_drive(gone) && from_drive(gone + K64));
+    drop(m.close());
 }
 
 #[test]

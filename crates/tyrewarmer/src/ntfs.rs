@@ -39,8 +39,26 @@ fn num(b: &[u8], at: usize, len: usize) -> Option<u64> {
     Some(b.get(at..at.checked_add(len)?)?.iter().rev().fold(0, |v, b| v << 8 | u64::from(*b)))
 }
 
-/// The attribute without a name of this kind, or its piece that begins at this cluster.
-fn attribute(record: &[u8], kind: u64, piece: u64) -> Option<&[u8]> {
+/// Checks a record of the file table, and makes it readable. The last two bytes of each sector are
+/// kept elsewhere, to notice what was written in part.
+fn repair(r: &mut [u8]) -> Option<()> {
+    if r.get(..4)? != b"FILE" {
+        return None;
+    }
+    let (saved, count) = (num(r, 4, 2)? as usize, num(r, 6, 2)? as usize);
+    for sector in 1..count.min(r.len() / 512 + 1) {
+        let (last, right) = (sector * 512 - 2, saved + sector * 2);
+        if num(r, last, 2)? != num(r, saved, 2)? {
+            return None;
+        }
+        let right = [*r.get(right)?, *r.get(right + 1)?];
+        r[last..last + 2].copy_from_slice(&right);
+    }
+    Some(())
+}
+
+/// The attribute without a name of this kind, or its piece that begins at this cluster, or any.
+fn attribute(record: &[u8], kind: u64, piece: Option<u64>) -> Option<&[u8]> {
     let mut at = num(record, 20, 2)? as usize;
     loop {
         let (this, len) = (num(record, at, 4)?, num(record, at + 4, 4)? as usize);
@@ -48,14 +66,14 @@ fn attribute(record: &[u8], kind: u64, piece: u64) -> Option<&[u8]> {
             return None;
         }
         let a = record.get(at..at + len)?;
-        if this == kind && a[9] == 0 && (a[8] == 0 || num(a, 16, 8)? == piece) {
+        if this == kind && a[9] == 0 && (a[8] == 0 || piece.is_none_or(|p| num(a, 16, 8) == Some(p))) {
             return Some(a);
         }
         at += len;
     }
 }
 
-fn total(runs: &[Run]) -> u64 {
+pub fn total(runs: &[Run]) -> u64 {
     runs.iter().map(|r| r.1).sum()
 }
 
@@ -83,19 +101,7 @@ impl<'a> Volume<'a> {
     /// A record of the file table, given where it is.
     fn record(&self, at: u64) -> Option<Buf> {
         let mut r = read(self.disk, at, self.record as usize).ok()?;
-        if &r[..4] != b"FILE" {
-            return None;
-        }
-        // The last two bytes of each sector are kept elsewhere, to notice what was written in part.
-        let (saved, count) = (num(&r, 4, 2)? as usize, num(&r, 6, 2)? as usize);
-        for sector in 1..count.min(self.record as usize / 512 + 1) {
-            let (last, right) = (sector * 512 - 2, saved + sector * 2);
-            if num(&r, last, 2)? != num(&r, saved, 2)? {
-                return None;
-            }
-            let right = [*r.get(right)?, *r.get(right + 1)?];
-            r[last..last + 2].copy_from_slice(&right);
-        }
+        repair(&mut r)?;
         Some(r)
     }
 
@@ -150,7 +156,7 @@ impl<'a> Volume<'a> {
     /// two restart pages of the log.
     pub fn places(&self) -> Option<[(u64, usize); PLACES]> {
         let log = self.record(self.table + self.record * 2)?;
-        let log = self.runs(attribute(&log, DATA, 0)?)?.first()?.0;
+        let log = self.runs(attribute(&log, DATA, Some(0))?)?.first()?.0;
         let record = self.record as usize;
         (log + 8192 <= self.end).then(|| [(self.start, 512), (self.table, record), (self.table + self.record, record * 3), (log, 4096), (log + 4096, 4096)])
     }
@@ -159,9 +165,9 @@ impl<'a> Volume<'a> {
     /// the file does, whoever changes it.
     pub fn table(&self) -> Option<Vec<Run>> {
         let first = self.record(self.table)?;
-        let data = attribute(&first, DATA, 0)?;
+        let data = attribute(&first, DATA, Some(0))?;
         let (size, mut runs) = (num(data, 48, 8)?, self.runs(data)?);
-        if let Some(list) = attribute(&first, LIST, 0) {
+        if let Some(list) = attribute(&first, LIST, Some(0)) {
             // It is in so many pieces that their places do not fit in a record: the others are in
             // records of its own, each of them in the pieces before.
             let list = self.content(list)?;
@@ -183,7 +189,7 @@ impl<'a> Volume<'a> {
                         skip = skip.checked_sub(*len)?;
                         None
                     })?;
-                    runs.extend(self.runs(attribute(&self.record(place)?, DATA, piece)?)?);
+                    runs.extend(self.runs(attribute(&self.record(place)?, DATA, Some(piece))?)?);
                 }
                 at += len;
             }
@@ -199,6 +205,18 @@ impl<'a> Volume<'a> {
             r.1 > 0
         });
         Some(runs)
+    }
+
+    /// Where the content of the files is, given a part of the file table. Pieces shorter than `least`
+    /// are left out.
+    pub fn files(&self, part: &mut [u8], least: u64, out: &mut Vec<Run>) {
+        for r in part.chunks_exact_mut(self.record as usize) {
+            // Those of deleted files are still there.
+            let used = num(r, 22, 2).is_some_and(|flags| flags & 1 == 1) && repair(r).is_some();
+            if let Some(runs) = used.then(|| attribute(r, DATA, None)).flatten().and_then(|a| self.runs(a)) {
+                out.extend(runs.into_iter().filter(|(_, len)| *len >= least));
+            }
+        }
     }
 
     /// Whether the log says that the volume is in use, as after a power failure. Then the drivers
