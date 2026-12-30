@@ -1,0 +1,28 @@
+name: My numbers
+description: How much quicker your hard drive became
+title: "(your hard drive) with (your SSD)"
+labels: [measurements]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Slow results are as useful as good ones: they say where TyreWarmer does not help.
+
+        In the window, choose **Measure the difference** and then **Share on GitHub**: this form
+        comes filled in. From a terminal opened as administrator it is `tyrewarmer bench E:`.
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: As the program wrote it. It has no names, no serial numbers and no paths.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else?
+      description: >-
+        How long a game takes to load with a watch in your hand, a drive connected by USB,
+        an antivirus that is not that of Windows, something that surprised you.
+    validations:
+      required: false

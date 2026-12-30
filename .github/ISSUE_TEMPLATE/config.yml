@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: How to use it, and what to do if something goes wrong
+    url: https://github.com/DebugSultan/tyrewarmer/blob/prototipo/docs/guide.md
+    about: The answer may be there already.
+  - name: A security problem
+    url: https://github.com/DebugSultan/tyrewarmer/security/advisories/new
+    about: Please report it in private, not in an issue.

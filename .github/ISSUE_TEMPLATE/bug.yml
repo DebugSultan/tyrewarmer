@@ -1,0 +1,59 @@
+name: Something does not work
+description: A drive that does not come back, a wrong file, an error, a game that refuses to start
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **If a file is wrong or missing**, choose *Stop making it quicker* in the settings before
+        anything else, and do not empty the cache: what is on the SSD can tell what happened.
+        If the hard drive does not come back,
+        [this is how to take it back by hand](https://github.com/DebugSultan/tyrewarmer/blob/prototipo/docs/guide.md#if-something-goes-wrong).
+  - type: dropdown
+    id: data
+    attributes:
+      label: Did you lose data, or read something wrong?
+      options:
+        - "No"
+        - "Yes, or I think so"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw. With the exact words of the message, if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: again
+    attributes:
+      label: How to make it happen again
+      placeholder: "It happens every time I..., or it happened only once"
+    validations:
+      required: true
+  - type: textarea
+    id: drives
+    attributes:
+      label: The drives
+      description: What `tyrewarmer drives` and `tyrewarmer status` say, from a terminal opened as administrator in `C:\Program Files\TyreWarmer`.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: TyreWarmer and Windows
+      placeholder: "0.2.0, Windows 11 26H2. The first is at the bottom of the settings, the second in winver"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: The log
+      description: >-
+        The last lines of `C:\ProgramData\TyreWarmer\log.txt`. It has the models of your drives, and
+        it can have the names of programs and files that were in use: read it before you paste it.
+      render: text
+    validations:
+      required: false

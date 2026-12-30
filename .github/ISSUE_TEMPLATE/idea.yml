@@ -1,0 +1,17 @@
+name: An idea
+description: Something TyreWarmer should do, or do differently
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you are trying to do
+      description: The problem, before the solution. With your drives and your games, if they matter.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How you would like it to work
+    validations:
+      required: false
