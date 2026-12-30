@@ -120,6 +120,8 @@ fn random_use_with_power_failures() {
                     }
                     17 => sometimes_log(&mut rng, &m.cache, Some(&mut model)),
                     18 => drop(m.cache.maintain(Duration::ZERO)),
+                    // Seldom, or there would never be many copies.
+                    _ if rng.below(20) == 0 => m.cache.empty(),
                     _ => drop(m.cache.flush()),
                 }
                 if m.hdd.power.0.load(SeqCst) <= 0 {
@@ -183,6 +185,8 @@ fn concurrent_use_with_power_failures() {
                                 }
                             } else if rng.below(40) == 0 {
                                 let _ = m.cache.maintain(Duration::ZERO);
+                            } else if rng.below(100) == 0 {
+                                m.cache.empty();
                             } else {
                                 let before: Vec<u32> = done[at..at + count].iter().map(|d| d.load(SeqCst)).collect();
                                 let mut b = vec![0; count * 512];
@@ -241,6 +245,30 @@ fn a_clean_restart_keeps_the_copies_and_verifies_them() {
     let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
     m.compare("damaged SSD");
     assert!(m.cache.stats().damaged > 100);
+}
+
+#[test]
+fn emptied_on_request_it_starts_again_as_new() {
+    let (hdd, ssd) = warm(&mut Rng(3));
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.compare("before");
+    m.cache.empty();
+    let s = m.cache.stats();
+    assert_eq!((s.used, s.ssd_read, s.hdd_read, s.stored), (0, 0, 0, 0), "nothing is left, not even the counts");
+    m.compare("emptied");
+    m.cache.settle();
+    // Except what was read ahead, that may be there already when its turn comes.
+    let s = m.cache.stats();
+    assert!(s.hdd_read > HDD as u64 * 3 / 4, "{} bytes came from the drive", s.hdd_read);
+    m.compare("full again");
+    assert_eq!(m.cache.stats().hdd_read, s.hdd_read);
+    m.cache.empty();
+    let (hdd, ssd) = m.close();
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    // What closing itself reads, to recognise the drive, is stored again.
+    let Start::Kept { lines, clean: true } = m.start else { panic!("{:?}", m.start) };
+    assert!(lines < 100, "{lines} lines came back");
+    m.compare("emptied and restarted");
 }
 
 #[test]

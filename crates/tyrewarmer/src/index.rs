@@ -311,6 +311,13 @@ impl Index {
         }
     }
 
+    /// Forgets everything, also what was lost. Whoever pinned a slot can still finish reading it.
+    pub fn clear(&mut self) {
+        self.retain(|_| false);
+        self.lost.fill((NONE, 0));
+        self.next = 0;
+    }
+
     pub fn pages(&self) -> usize {
         self.dirty.len()
     }

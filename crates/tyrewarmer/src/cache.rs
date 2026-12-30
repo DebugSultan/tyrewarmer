@@ -538,6 +538,17 @@ impl Cache {
         }
     }
 
+    /// Forgets every copy and starts counting again, as on the first day. The drive can be in use.
+    pub fn empty(&self) {
+        let mut st = self.state();
+        // Also those on their way to the SSD: whoever reads them gets them anyway.
+        st.fetches.clear();
+        st.index.clear();
+        // Seen by nobody in between, or some would count what is not there any more.
+        let c = &self.stats;
+        [&c.ssd_read, &c.hdd_read, &c.written, &c.stored, &c.skipped, &c.damaged].iter().for_each(|n| n.store(0, Relaxed));
+    }
+
     /// Where the copies are.
     pub fn ssd(&self) -> Arc<dyn Disk> {
         self.ssd.clone()
