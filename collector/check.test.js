@@ -1,4 +1,4 @@
-// node --test collector/
+// node --test
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
