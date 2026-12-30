@@ -12,7 +12,14 @@ on few computers.
   could turn it on by itself later.
 
 ## Turning it on
-Open `tyrewarmer.exe` with a double click. It proposes a hard drive, an SSD and a size: change
+Download `tyrewarmer.exe` from the [releases](https://github.com/DebugSultan/tyrewarmer/releases).
+It is not signed yet, so Windows says that it does not know who made it: **More info**, then
+**Run anyway**. To be sure that it is the file built by GitHub from this source, compare its hash
+with the one next to the download:
+
+    Get-FileHash tyrewarmer.exe
+
+Open it with a double click. It proposes a hard drive, an SSD and a size: change
 them if you like, and press **Turn on**. Windows asks for your permission, the drive disappears
 for a few seconds, and it comes back with the same letter and the same files.
 

@@ -142,8 +142,10 @@ starts from, or on Linux servers, that have `bcache` and `lvmcache` already.
 ## Try it
 
 You need Windows 11, a hard drive that is not the one Windows starts from, and some room on an
-SSD formatted as NTFS. Open `tyrewarmer.exe`: it finds the drives, suggests a size, and asks for
-one click. From then on it starts with Windows, and stays in an icon near the clock.
+SSD formatted as NTFS. Download `tyrewarmer.exe` from the
+[releases](https://github.com/DebugSultan/tyrewarmer/releases) and open it: it finds the drives,
+suggests a size, and asks for one click. From then on it starts with Windows, and stays in an icon
+near the clock.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/window-dark.png">
