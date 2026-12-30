@@ -12,6 +12,7 @@ SERIES = [("hdd", "Hard drive alone"), ("first", "First time"), ("then", "After 
 
 # Seconds, medians. The conditions are in docs/misure.md.
 LOADS = [
+    ("BeamNG.drive", "from the desktop to the car, on a map", (86.7, 89.7, 52.8)),
     ("F1 24", "a track, from the menu to the wheel", (41.6, 42.8, 16.5)),
 ]
 READS = [

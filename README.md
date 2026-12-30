@@ -47,6 +47,15 @@ a 256 GB M.2 SATA SSD for the cache. The memory of Windows is emptied before eac
 nothing comes from there.
 
 <!-- loads -->
+**Starting BeamNG.drive straight into a map** (West Coast USA), by a script, median of three
+rounds that were all alike:
+
+| | loading the map | from the desktop to the car | read from the hard drive |
+|---|---|---|---|
+| hard drive alone | 45.3 s | 86.7 s | 3.2 GB |
+| first time | 51.3 s | 89.7 s | 4.8 GB |
+| **after that** | **31.0 s** | **52.8 s** | **2 MB** |
+
 **Loading a track in F1 24**, timed by hand, one run for each:
 
 | | to the main menu | loading the track | read from the hard drive |
@@ -74,7 +83,7 @@ SSD here was an older one, of 128 GB:
 What does not change: the first time is as slow as the hard drive, the processor and the
 graphics card still have their part of the work to do, and a download is as fast as your line.
 All the numbers, with their conditions and the ones that did not go well, are
-[here](docs/misure.md) (in Italian).
+[here](docs/measurements.md).
 
 ## How it works
 
@@ -133,13 +142,23 @@ starts from, or on Linux servers, that have `bcache` and `lvmcache` already.
 ## Try it
 
 You need Windows 11, a hard drive that is not the one Windows starts from, and some room on an
-SSD formatted as NTFS. From a terminal opened as administrator, with `E:` on the hard drive and
-`C:` on the SSD:
+SSD formatted as NTFS. Open `tyrewarmer.exe`: it finds the drives, suggests a size, and asks for
+one click. From then on it starts with Windows, and stays in an icon near the clock.
+
+<!-- window -->
+<!-- /window -->
+
+**First, a copy of the data you do not want to lose**: it is tested hard, but on few computers.
+[The guide](docs/guide.md) has the rest, and what to do if something goes wrong.
+
+The same from a terminal opened as administrator, with `E:` on the hard drive and `C:` on the
+SSD:
 
     tyrewarmer drives            list the drives and the best cache size for each
     tyrewarmer attach E: C:      start caching, now and at every boot
     tyrewarmer status            how much comes from the SSD
     tyrewarmer fast E: on        write to the SSD first: for installing games
+    tyrewarmer empty E:          forget all the copies
     tyrewarmer check             compare every copy with the hard drive
     tyrewarmer detach E:         stop, and leave the hard drive as it was
     tyrewarmer uninstall         detach everything and remove TyreWarmer
@@ -149,8 +168,9 @@ SSD formatted as NTFS. From a terminal opened as administrator, with `E:` on the
 | up to 500 GB | 32 GB | **64 GB** | 128 GB |
 | 1 TB and more | 64 GB | **256 GB** | 512 GB |
 
-These sizes come from [a simulation](docs/dimensioni.md) of 240 evenings of play. An SSD of its
-own is best. On the one Windows starts from, TyreWarmer takes a quarter at most.
+These sizes come from [a simulation](docs/sizes.md) of 240 evenings of play. An SSD of its own is
+best. On the one Windows starts from, TyreWarmer suggests a quarter at most, and you can choose
+otherwise.
 
 ## How it is tested
 
@@ -167,8 +187,6 @@ a wrong one is noticed without trusting any other copy.
 
 ## What comes next
 
-- **A window** for all this: an icon near the clock, a guide for the first time, a switch for
-  fast writes, a button to empty the cache. In progress.
 - **More computers.** So far it has run on one gaming PC and on a virtual machine. That is not
   enough.
 - **Online games.** The anti-cheat of EA accepts it, up to driving alone. Real matches, and the
@@ -184,10 +202,8 @@ a wrong one is noticed without trusting any other copy.
 
 ## Documents
 
-In Italian, for now:
-
-- [How to use it, and what to do if something goes wrong](docs/guida.md)
-- [How large the SSD should be](docs/dimensioni.md)
-- [Measurements](docs/misure.md)
+- [How to use it, and what to do if something goes wrong](docs/guide.md)
+- [How large the SSD should be](docs/sizes.md)
+- [Measurements](docs/measurements.md)
 
 MIT licence.
