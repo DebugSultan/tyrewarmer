@@ -7,10 +7,11 @@ mod library;
 mod os;
 
 use library::{fill, seed, Entry, BLOCK};
+use tyrewarmer::bench::{part_of, walk, PIECE};
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     time::Instant,
 };
@@ -256,48 +257,6 @@ fn same(one: &Path, other: &Path, threads: usize) -> u64 {
         }
     });
     tally.report("same", files.len(), start)
-}
-
-/// At most this much of each file: games read a piece of their largest archives, not all of them.
-const PIECE: u64 = 256 << 20;
-
-/// Every file under `dir`, folder by folder, always in the same order.
-fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> std::io::Result<()> {
-    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    let mut folders = Vec::new();
-    for e in entries {
-        let kind = e.file_type()?;
-        if kind.is_dir() {
-            folders.push(e.path());
-        } else if kind.is_file() {
-            out.push((e.path(), e.metadata()?.len()));
-        }
-    }
-    folders.iter().try_for_each(|f| walk(f, out))
-}
-
-/// The files of one part: groups of neighbours, as a game reads the folder of a car or of a map,
-/// picked here and there. Two parts never share a file, so each can be read "for the first time".
-fn part_of(files: &[(PathBuf, u64)], part: usize, parts: usize, limit: u64) -> Vec<&(PathBuf, u64)> {
-    let mut groups: Vec<_> = files.chunks(16).collect();
-    // Few files, all large: one at a time, or some parts would stay empty.
-    if groups.len() < parts * 8 {
-        groups = files.chunks(1).collect();
-    }
-    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
-    for i in (1..groups.len()).rev() {
-        groups.swap(i, (library::next(&mut rng) % (i as u64 + 1)) as usize);
-    }
-    let (mut out, mut total) = (Vec::new(), 0);
-    for f in groups.into_iter().skip(part).step_by(parts.max(1)).flatten() {
-        if total >= limit {
-            break;
-        }
-        total += f.1.min(PIECE);
-        out.push(f);
-    }
-    out
 }
 
 /// Reads a part of a real game. The digest printed at the end depends on every byte and on the

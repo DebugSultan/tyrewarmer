@@ -60,6 +60,9 @@ pub enum Request {
     Fast { letter: String, on: bool, size: Option<u64> },
     /// Forgets all the copies.
     Empty { letter: String },
+    /// For so many seconds the hard drive is read as if there was no cache, to measure it. With zero
+    /// that ends at once.
+    Rest { letter: String, seconds: u64 },
     /// Starts again with a cache of another size, on the same SSD.
     Resize { letter: String, size: u64, force: bool },
     /// Compares all the copies with the hard drives.

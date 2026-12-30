@@ -3,6 +3,7 @@
 pub mod drive;
 pub mod initiator;
 pub mod install;
+pub mod measure;
 pub mod pipe;
 pub mod port;
 pub mod secure;

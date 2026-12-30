@@ -5,8 +5,11 @@ mod elevate;
 mod state;
 mod web;
 
-use super::{error, install, pipe, wide};
-use crate::config::{Answer, Request};
+use super::{error, install, measure, pipe, wide};
+use crate::{
+    bench,
+    config::{Answer, Request},
+};
 use elevate::End;
 use serde::Deserialize;
 use state::{Event, State, Wake};
@@ -16,7 +19,11 @@ use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
     process::Command,
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{channel, Receiver, Sender},
+        Mutex,
+    },
     time::{Duration, SystemTime},
 };
 use web::Page;
@@ -69,7 +76,18 @@ enum Said {
     Detach { letter: String, #[serde(default)] force: bool },
     Uninstall { #[serde(default)] force: bool },
     Update,
+    /// What can be measured on a drive.
+    Games { letter: String },
+    /// Without a place in that list, any game.
+    Bench { letter: String, game: Option<usize> },
+    Stop,
+    Share,
 }
+
+/// The measurement has to end.
+static STOP: AtomicBool = AtomicBool::new(false);
+/// Where the last one can be shown to the others.
+static LINK: Mutex<String> = Mutex::new(String::new());
 
 struct App {
     tray: HWND,
@@ -333,6 +351,8 @@ unsafe extern "system" fn window_procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM
         }
         WM_SETTINGCHANGE => paint_title(h),
         WM_CLOSE => {
+            // Nobody is there to read the numbers.
+            STOP.store(true, Relaxed);
             if with(|a| a.jobs.get()) > 0 {
                 // The page has to hear how it ends.
                 let _ = ShowWindow(h, SW_HIDE);
@@ -379,6 +399,50 @@ fn said(json: String) {
         Said::Detach { letter, force: f } => elevated(format!("detach {letter}{}", force(f))),
         Said::Uninstall { force: f } => elevated(format!("uninstall{}", force(f))),
         Said::Update => elevated("install".into()),
+        Said::Games { letter } => with(|a| {
+            let (post, tray) = (a.post.clone(), a.tray.0 as isize);
+            std::thread::spawn(move || {
+                let names: Vec<String> = measure::list(&letter).into_iter().map(|g| g.name).collect();
+                say(&post, tray, &serde_json::json!({ "type": "games", "letter": letter, "names": names }));
+            });
+        }),
+        Said::Bench { letter, game } => measure(letter, game),
+        Said::Stop => STOP.store(true, Relaxed),
+        Said::Share => browse(&LINK.lock().unwrap()),
+    }
+}
+
+/// Says something to the page from another thread.
+fn say(post: &Sender<Event>, tray: isize, what: &serde_json::Value) {
+    let _ = post.send(Event::Say(what.to_string()));
+    // SAFETY: plain call.
+    let _ = unsafe { PostMessageW(Some(HWND(tray as _)), EVENT, WPARAM(0), LPARAM(0)) };
+}
+
+fn measure(letter: String, game: Option<usize>) {
+    STOP.store(false, Relaxed);
+    job(move |post, tray| {
+        // Only the thread that reads the last byte of a hundredth speaks.
+        let post = Mutex::new(post.clone());
+        let tell = |what| say(&post.lock().unwrap(), tray, &what);
+        let which = game.map(|n| (n + 1).to_string());
+        match measure::run(&letter, which.as_deref(), &|n| tell(serde_json::json!({ "type": "measured", "n": n })), &|| STOP.load(Relaxed)) {
+            Ok(r) => {
+                *LINK.lock().unwrap() = bench::link(&r.title(), &r.markdown());
+                tell(r.json());
+            }
+            Err(_) if STOP.load(Relaxed) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(End::Done)
+    });
+}
+
+/// Opens an address of ours in the browser of the user.
+fn browse(address: &str) {
+    if address.starts_with("https://") {
+        // SAFETY: the address ends with a zero, and outlives the call.
+        unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide(address).as_ptr()), None, None, SW_SHOWNORMAL) };
     }
 }
 
@@ -430,9 +494,7 @@ fn as_administrator(command: &str, first: bool, window: isize, post: &Sender<Eve
     let program = if installed.exists() && install::installed() && !(first || command == "install" && state::is_update()) { installed } else { std::env::current_exe()? };
     let post = post.clone();
     elevate::run(&program, command, window, move |line| {
-        let _ = post.send(Event::Say(serde_json::json!({ "type": "progress", "text": line }).to_string()));
-        // SAFETY: plain call.
-        let _ = unsafe { PostMessageW(Some(HWND(tray as _)), EVENT, WPARAM(0), LPARAM(0)) };
+        say(&post, tray, &serde_json::json!({ "type": "progress", "text": line }));
     })
 }
 

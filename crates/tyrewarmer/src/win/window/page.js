@@ -4,10 +4,11 @@ const view = $("#view"), sheet = $("#sheet");
 let S = null;          // how things are, from the program
 let T = TEXTS.en;
 let at = 0;            // drive being looked at
-let mode = "auto";     // auto, setup, busy, ready, removed
+let mode = "auto";     // auto, setup, busy, ready, measured, removed
 let busy = null;       // what is being done: { do, letter, force, ... }
 let failure = null;
 let pick = {};         // choices of the setup
+let report = null;      // the last measurement
 let shown = "";        // to draw again only what changed
 
 const send = (m) => window.chrome.webview.postMessage(m);
@@ -121,7 +122,7 @@ function drive() {
     <div class="reads"><div><i style="background:var(--warm)"></i><span>${t("ssd_reads")}</span><b data-ssd></b></div><div><i style="background:var(--cold)"></i><span>${t("hdd_reads")}</span><b data-hdd></b></div></div>${news}
     <section><div class="row"><h2>${t("cache")}</h2><span class="amount" data-used></span></div><div class="meter"><i></i></div></section>
     <section><div class="row"><h2 id="fast">${t("fast")}</h2><input type="checkbox" role="switch" class="switch" aria-labelledby="fast" data-do="fast"></div><p data-fast></p></section>
-    <div class="end"><button class="link" data-do="empty">${t("empty")}</button></div>`;
+    <div class="end row" style="justify-content:space-between"><button class="link" data-do="measure" ${s.broken ? "disabled" : ""}>${t("measure")}</button><button class="link" data-do="empty">${t("empty")}</button></div>`;
 }
 /** What changes every second, without touching the rest. */
 function numbers() {
@@ -152,6 +153,19 @@ function ready() {
 function working() {
   return `<div class="progress" style="margin:auto 0">${tyre(false)}<h1>${t(`working_${busy.do}`, esc(busy.letter || ""))}</h1><p>${!busy.asked ? t("asking") : busy.said ? esc(said(busy.said)) : busy.letter ? t("working_text", esc(busy.letter)) : ""}</p></div>`;
 }
+/** The band gets warm as the measurement goes on: this one has an end. */
+function measuring() {
+  return `<div class="progress" style="margin:auto 0">${tyre(false, "", "x")}<h1>${t("measuring", esc(busy.letter))}</h1><p>${t("measuring_text", esc(busy.letter))}</p></div><button class="plain" data-do="stop" ${busy.stopping ? "disabled" : ""}>${t("stop")}</button>`;
+}
+function measured() {
+  const r = report, most = Math.max(...r.rounds.map((x) => x.seconds)), n = (v) => v.toLocaleString(S.lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const bar = (x) => `<div class="bar ${x.kind}"><span>${t(`round_${x.kind}`)}</span><b>${n(x.seconds)} s</b><i style="width:${(x.seconds / most) * 100}%"></i></div>`;
+  const last = r.rounds.at(-1);
+  return `<button class="icon" data-do="home" aria-label="${t("back")}" style="margin:0 0 0 -10px">${BACK}</button>
+    <h1>${r.gain >= 1.15 ? t("times", n(r.gain)) : t("no_times")}</h1><p style="margin-top:6px">${t("measured_text", esc(r.game))}</p>
+    <div class="bars">${r.rounds.map(bar).join("")}</div>${last.ssd < 90 ? `<p class="hint">${t("few", last.ssd)}</p>` : ""}
+    <div class="end"><p style="margin-bottom:12px">${t("share_text")}</p><div class="two"><button class="plain" data-do="copy">${t("copy")}</button><button class="go" data-do="share">${t("share")}</button></div></div>`;
+}
 function stopped() {
   return `${tyre(true)}<h1>${t("stopped")}</h1><p style="margin-top:6px">${t("stopped_text")}</p>${failed()}<div class="end"><button class="go" data-do="restart">${t("restart")}</button></div>`;
 }
@@ -159,7 +173,7 @@ function stopped() {
 function draw() {
   if (!S) return;
   at = Math.min(at, Math.max(0, S.disks.length - 1));
-  const page = mode === "busy" ? working : mode === "removed" ? () => `${tyre(true)}<h1>${t("removed")}</h1><p style="margin-top:6px">${t("removed_text")}</p><div class="end"><button class="plain" data-do="close">${t("close")}</button></div>`
+  const page = mode === "busy" ? (busy.do === "bench" ? measuring : working) : mode === "measured" && report ? measured : mode === "removed" ? () => `${tyre(true)}<h1>${t("removed")}</h1><p style="margin-top:6px">${t("removed_text")}</p><div class="end"><button class="plain" data-do="close">${t("close")}</button></div>`
     : mode === "ready" && S.disks.length ? ready : S.installed && !S.running ? stopped : mode === "setup" || !S.disks.length ? setup : drive;
   const html = page();
   if (page === setup && !html) return send({ do: "look" });
@@ -176,6 +190,11 @@ function draw() {
   }
   if (page === setup && pick.z && $("input[type=range]", view)) slid(pick.z, view);
   if (page === drive) numbers();
+  if (page === measuring) {
+    $(".number").textContent = `${busy.n || 0}%`;
+    $(".under").textContent = t(`phase_${Math.min(2, Math.floor((busy.n || 0) / 33.4))}`);
+    heat((busy.n || 0) / 100);
+  }
 }
 
 // ---------------------------------------------------------------- sheets over the page
@@ -197,6 +216,19 @@ function shut() {
 function ask(title, text, yes, action, danger) {
   open(`<h1>${title}</h1><p>${text}</p><div class="two"><button class="plain" data-do="shut" autofocus>${t("cancel")}</button><button class="${danger ? "plain danger" : "go"}" data-do="${action}">${yes}</button></div>`, true);
 }
+function measure() {
+  const l = letter();
+  open(`<h1>${t("measure_ask", esc(l))}</h1><p>${t("measure_text", esc(l))}</p><label class="field" style="margin:4px 0"><span>${t("game")}</span><select data-game autofocus><option value="">${t("any_game")}</option></select></label><div class="two"><button class="plain" data-do="shut">${t("cancel")}</button><button class="go" data-do="bench">${t("measure_yes")}</button></div>`, true);
+  send({ do: "games", letter: l });
+}
+function copy(b) {
+  const area = document.createElement("textarea");
+  area.value = report.text;
+  document.body.append(area);
+  area.select();
+  if (document.execCommand("copy")) b.textContent = t("copied");
+  area.remove();
+}
 let resizing = null;
 function settings() {
   const d = S.disks[at], l = esc(letter());
@@ -215,6 +247,7 @@ function settings() {
 /** Starts something that takes a while. The elevated ones change page until they end. */
 function run(action) {
   failure = null;
+  if (action.do === "bench") report = null;
   busy = action;
   if (action.do !== "fast" && action.do !== "empty") mode = "busy";
   shut();
@@ -234,6 +267,10 @@ const actions = {
   empty: () => ask(t("empty_ask", esc(letter())), t("empty_text"), t("empty_yes"), "empty-yes"),
   "ask-detach": () => ask(t("detach_ask", esc(letter())), t("detach_text"), t("detach_yes"), "detach"),
   "ask-uninstall": () => ask(t("uninstall_ask"), t("uninstall_text"), t("uninstall_yes"), "uninstall", true),
+  measure, copy,
+  bench: () => { const v = $("[data-game]", sheet).value; run({ do: "bench", letter: letter(), game: v === "" ? null : +v }); },
+  stop: () => { busy.stopping = true; send({ do: "stop" }); draw(); },
+  share: () => send({ do: "share" }),
   retry: () => run({ ...failure.action, force: false, asked: false, said: "" }),
   force: () => run({ ...failure.action, force: true, asked: false, said: "" }),
   good: () => { const z = sheet.hidden ? pick.z : resizing; z.value = z.good; slide(z); },
@@ -282,11 +319,19 @@ window.chrome.webview.addEventListener("message", ({ data: m }) => {
     // How much is left. How it ended has a page of its own.
     if (/ to go$| goes to the hard drive now/.test(m.text)) busy.said = m.text;
     draw();
+  } else if (m.type === "measured") {
+    if (busy) busy.n = m.n;
+    draw();
+  } else if (m.type === "report") {
+    report = m;
+  } else if (m.type === "games") {
+    const list = $("[data-game]", sheet);
+    if (!sheet.hidden && list && m.letter === letter()) list.append(...m.names.map((name, i) => new Option(name, i)));
   } else if (m.type === "done") {
     const was = busy;
     busy = null;
     failure = m.ok ? null : { text: m.text, refused: m.refused, action: was };
-    if (mode === "busy") mode = m.ok ? { attach: "ready", uninstall: "removed" }[was.do] || "auto" : was.do === "attach" && S.disks.length ? "setup" : "auto";
+    if (mode === "busy") mode = m.ok ? { attach: "ready", uninstall: "removed", bench: "measured" }[was.do] || "auto" : was.do === "attach" && S.disks.length ? "setup" : "auto";
     if (m.ok && was.do !== "attach") S.drives = null;
     draw();
   }

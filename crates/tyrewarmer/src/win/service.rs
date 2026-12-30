@@ -37,6 +37,8 @@ const EARLY_FAST: Duration = Duration::from_secs(60);
 /// How long what waits can go on being transferred while the computer shuts down.
 const LAST_WRITES: Duration = Duration::from_secs(15);
 /// Room for the writes that wait: a quarter of the cache, within these limits.
+/// Who measures the hard drive alone has to ask again before these seconds.
+const MOST_REST: u64 = 60;
 const MIN_FAST: u64 = 256 << 20;
 const MOST_FAST: u64 = 32 << 30;
 /// How long after a drive is served its letters are still put right.
@@ -661,6 +663,7 @@ impl Service {
             Request::Check => self.check_copies(),
             Request::Fast { letter, on, size } => self.fast(&letter, on, size),
             Request::Empty { letter } => self.empty(&letter),
+            Request::Rest { letter, seconds } => self.rest(&letter, seconds),
             Request::Resize { letter, size, force } => self.resize(&letter, size, force),
         };
         match done {
@@ -712,6 +715,14 @@ impl Service {
         let small = if size < least << 30 { format!("\nThat is little for this drive: with less than {least} GB, what one game reads may not fit") } else { String::new() };
         let much = better.map_or(String::new(), |b| format!("\nThat is a lot for the SSD Windows runs from: {} would leave it more room, and wear it less", human(b)));
         Ok(format!("{} now uses {} of {} as a cache{small}{much}", entry.letters(), human(size), cache))
+    }
+
+    fn rest(&self, letter: &str, seconds: u64) -> io::Result<String> {
+        let slots = self.slots.lock().unwrap();
+        let s = slots.iter().find(|s| s.has(letter)).ok_or_else(|| error(format!("{letter} does not use TyreWarmer")))?;
+        let Some(served) = &s.served else { return Err(error(format!("{letter} is not working now: {}", s.problem))) };
+        served.cache.rest(Duration::from_secs(seconds.min(MOST_REST)));
+        Ok(String::new())
     }
 
     fn empty(&self, letter: &str) -> io::Result<String> {

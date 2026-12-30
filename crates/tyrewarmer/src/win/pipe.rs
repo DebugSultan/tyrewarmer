@@ -137,7 +137,8 @@ pub fn serve_window(answer: impl Fn(Request) -> Answer) -> io::Result<()> {
         }
         let Ok(r) = serde_json::from_slice::<Request>(&m) else { return };
         let allowed = match r {
-            Request::Status => true,
+            // A rest only makes the drive slower, for a minute at most.
+            Request::Status | Request::Rest { .. } => true,
             Request::Fast { .. } | Request::Empty { .. } => secure::is_administrators(pipe),
             _ => false,
         };

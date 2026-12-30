@@ -4,6 +4,7 @@
 //! Windows, so that no kernel driver has to be written, signed or trusted.
 
 pub mod behind;
+pub mod bench;
 pub mod buf;
 pub mod cache;
 pub mod config;

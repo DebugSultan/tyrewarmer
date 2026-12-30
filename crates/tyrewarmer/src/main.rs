@@ -23,11 +23,12 @@ fn main() {
 mod cli {
     use std::{io, time::Duration};
     use tyrewarmer::{
+        bench::NUMBERS,
         config::{Answer, DiskStatus, Request},
         sizing::{advice, human, parse},
         win::{
             drive::{letters, Drive},
-            error, install, pipe, service, window,
+            error, install, measure, pipe, service, window,
         },
     };
 
@@ -44,6 +45,8 @@ mod cli {
   tyrewarmer fast <E:> off                   write everything to the drive first
   tyrewarmer empty <E:>                      forget all the copies
   tyrewarmer resize <E:> <size> [--force]    change the size of the cache, that starts from empty
+  tyrewarmer bench <E:> [folder]             read a part of a game from the drive alone and from
+                                             the SSD, and tell how much quicker it is
   tyrewarmer check                           compare every copy with the hard drive (minutes)
   tyrewarmer detach <E:> [--force]           back to the drive alone; nothing is lost
   tyrewarmer uninstall [--force]             detach everything and remove TyreWarmer
@@ -84,6 +87,8 @@ Run it from a terminal opened as administrator.";
             ["resize", letter, size] => resize(letter, size_of(size)?, force),
             ["status"] => ask(&Request::Status),
             ["check"] => ask(&Request::Check),
+            ["bench", letter] => bench(letter, None),
+            ["bench", letter, which] => bench(letter, Some(which)),
             ["uninstall"] => {
                 if !install::installed() {
                     return Err(error("TyreWarmer is not installed"));
@@ -117,6 +122,13 @@ Run it from a terminal opened as administrator.";
         settle(Some(letter), force)?;
         ask(&Request::Resize { letter: letter.into(), size, force })?;
         if fast { ask(&Request::Fast { letter: letter.into(), on: true, size: None }) } else { Ok(()) }
+    }
+
+    fn bench(letter: &str, which: Option<&str>) -> io::Result<()> {
+        println!("reading a game from {letter}, for some minutes: do not use that drive now");
+        let r = measure::run(letter, which, &|n| if n % 10 == 0 { println!("{n}%") }, &|| false)?;
+        println!("\n{}\nTo add these numbers to those of the others, paste them here:\n{NUMBERS}", r.markdown());
+        Ok(())
     }
 
     fn size_of(text: &str) -> io::Result<u64> {
