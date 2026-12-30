@@ -1,29 +1,140 @@
-# TyreWarmer
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/banner-dark.svg">
+  <img src="docs/img/banner-light.svg" alt="TyreWarmer. Keep the library on a hard drive. Play it from an SSD.">
+</picture>
 
-**Open-source SSD cache for large games on slow HDDs.**
+**TyreWarmer makes a small SSD work as a cache for a big hard drive, on Windows 11.** What you
+use ends up on the SSD by itself, a block at a time. Nothing to move, nothing to choose:
+letters, folders and games stay where they are.
 
-Keep your huge game library on a cheap hard drive and let a small SSD serve the
-blocks you actually use. The first load warms the cache, the next ones run at SSD
-speed. For Windows 11, with no custom kernel driver.
+It is free, open source (MIT), written in Rust, and it installs no kernel driver of its own.
 
-> Status: prototype. Tested hard, but on few computers. Do not use it on data you have no
+> [!WARNING]
+> It is a prototype, tested hard but on few computers. Do not use it on data you have no
 > copy of.
 
-On a gaming PC with a 1 TB 7200 rpm hard drive and a 256 GB M.2 SATA SSD, reading about 1 GB of each
-game from cold, 4 files at a time:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/loading-dark.svg">
+  <img src="docs/img/loading-light.svg" alt="Loading times with the hard drive alone, the first time with TyreWarmer, and after that. The numbers are in the table below.">
+</picture>
 
-| | hard drive | first time | after that |
+## Why
+
+Racing teams wrap their tyres in heated blankets before a car leaves the garage. A cold tyre
+needs a few laps to give grip, a warm one is ready from the first corner. A hard drive full of
+games has the same problem.
+
+**Libraries grow faster than budgets.** Assetto Corsa is 13 GB when you install it, and over
+300 GB once it has the cars and tracks you want. One evening of driving uses a few of them.
+
+**Large SSDs became expensive.** The 2 TB Samsung 990 Evo Plus went from $113 in July 2025 to
+$363 a year later ([source](https://www.harddiskprices.com/articles/ssd-prices-going-up)), as
+data centres for AI bought the memory chips. Hard drives got dearer too, but much less: in
+December 2026 [one shop](https://pcserverandparts.com/news/when-will-ssd-prices-go-down-2026/)
+sold used 12 TB hard drives at about $29 per TB, and a used 3.84 TB SSD at $128.
+
+**Hard drives are easy to find, and slow.** Not so much with one large file: with the thousands
+of small pieces a game asks for. The drive we test does 151 random reads per second. Our cheap
+SSD does 4,080.
+
+So keep the terabytes on the hard drive, and let 128 or 256 GB of SSD hold the part you really
+no mature open source equivalent for Windows, so here is one.
+
+## The numbers
+
+A gaming PC with a Ryzen 5 2600, 16 GB of memory, a GTX 1070, a 1 TB hard drive at 7200 rpm and
+a 256 GB M.2 SATA SSD for the cache. The memory of Windows is emptied before each run, so
+nothing comes from there.
+
+<!-- loads -->
+**Loading a track in F1 24**, timed by hand, one run for each:
+
+| | to the main menu | loading the track | read from the hard drive |
 |---|---|---|---|
-| Assetto Corsa | 23.1 s | 14.5 s | 5.2 s |
-| BeamNG.drive | 28.0 s | 16.1 s | 7.0 s |
-| City Car Driving | 27.5 s | 16.8 s | 8.2 s |
-| DiRT Rally | 15.2 s | 10.3 s | 4.2 s |
-| Euro Truck Simulator 2 | 19.4 s | 9.9 s | 4.4 s |
+| hard drive alone | 70.5 s | 41.6 s | 4.7 GB |
+| first time | 66.5 s | 42.8 s | 4.4 GB |
+| **after that** | **53.6 s** | **16.5 s** | **0.1 GB** |
+<!-- /loads -->
 
-## Use
+**Reading the files of five games**, always the same ones, median of three different parts. The
+SSD here was an older one, of 128 GB:
 
-From a terminal opened as administrator, with `E:` on the hard drive and `C:` on the
-SSD:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/reading-dark.svg">
+  <img src="docs/img/reading-light.svg" alt="Seconds to read about 1 GB of five games. Hard drive alone: 15 to 28. First time: 10 to 17. After that: 4 to 8.">
+</picture>
+
+**Writing a game to the hard drive** goes through the SSD too, if you turn on fast writes:
+
+| | fast writes off | fast writes on |
+|---|---|---|
+| copy City Car Driving, 8.3 GB in 21,843 files | 80 to 119 s | **33 to 36 s** |
+| 1 MB pieces in no order, as Steam writes them | 95 to 103 MB/s | **359 MB/s** |
+
+What does not change: the first time is as slow as the hard drive, the processor and the
+graphics card still have their part of the work to do, and a download is as fast as your line.
+All the measurements, with their conditions and the ones that went badly, are in the
+[design document](docs/progetto.md) (in Italian).
+
+## How it works
+
+```mermaid
+flowchart LR
+    G[Game] --> W[Windows<br>NTFS]
+    W --> T{TyreWarmer}
+    T -->|used before| S[(SSD)]
+    T -->|first time| H[(Hard drive)]
+    H -.->|copy for next time| S
+```
+
+A service opens the whole hard drive and presents it to Windows again, on this computer only,
+through the iSCSI client that is part of every Windows 11. That client is signed by Microsoft
+and always there, so no driver of ours is needed.
+
+- **It works on blocks, not on files.** Of a 100 GB file, only the parts that are read take
+  room on the SSD.
+- **Your data is always on the hard drive.** Every write gets there before it is confirmed,
+  and the SSD only holds copies. If it dies, nothing is lost: the drive goes on at its own
+  speed. We know because we took one out.
+- **Unless you ask for speed.** With fast writes on, what you write is confirmed when it is on
+  the SSD, and moves to the hard drive in the background. A power cut loses nothing that was
+  flushed. If the SSD dies in that moment, the last writes are lost, and the drive is as it was
+  shortly before. Fine for a game you can download again, not for your photos: there is a switch.
+- **The hard drive stays a plain NTFS disk.** Without TyreWarmer it reads as before, on any PC.
+- **A virus scan does not empty it.** What is used again is kept. What is read once only
+  competes for the rest.
+- **Old data is never served.** Every copy has a checksum, and if the drive was used on another
+  computer the cache starts again from empty.
+
+## Who it is for
+
+Anyone with **a lot of data, of which a small part is used again and again**. We built it for
+games and measured it with games. The others below have the same shape, and we would love to
+see numbers from them.
+
+| | what stays on the hard drive | what ends up on the SSD |
+|---|---|---|
+| **Sim racing and modded games** | hundreds of cars, tracks and mods | the ones you drive this month |
+| **Game libraries** | everything you own, installed | what you are playing |
+| **Flight simulators** | the scenery of half the world | the airports you fly from |
+| **Music production** | sample libraries and virtual instruments | the sounds of your current projects |
+| **Photography** | years of raw files | the catalogue, the previews, the last shoots |
+| **Video editing** | footage and finished work | proxies, titles and assets you use everywhere |
+| **3D, CAD and maps** | textures, parts, point clouds, tiles | those of the open project |
+| **Game and software development** | engines, assets, repositories, virtual machines | what every build reads again |
+| **Local AI models** | dozens of models, tens of GB each | the two or three you load every day |
+| **Research** | data sets | the one every run goes through |
+| **Schools, labs, gaming cafés** | the same large software on every PC | the lesson, or the game, of the day |
+| **Older PCs** | the disk that is already there | an upgrade with nothing to reinstall |
+
+**It does not help** with what is read only once (films, backups), with the drive Windows itself
+starts from, or on Linux servers, that have `bcache` and `lvmcache` already.
+
+## Try it
+
+You need Windows 11, a hard drive that is not the one Windows starts from, and some room on an
+SSD formatted as NTFS. From a terminal opened as administrator, with `E:` on the hard drive and
+`C:` on the SSD:
 
     tyrewarmer drives            list the drives and the best cache size for each
     tyrewarmer attach E: C:      start caching, now and at every boot
@@ -33,43 +144,50 @@ SSD:
     tyrewarmer detach E:         stop, and leave the hard drive as it was
     tyrewarmer uninstall         detach everything and remove TyreWarmer
 
-Letters and files stay the same. A dedicated SSD is best; on the one Windows runs
-from, at most a quarter can be used.
+| hard drive | at least | **best** | more is wasted |
+|---|---|---|---|
+| up to 500 GB | 32 GB | **64 GB** | 128 GB |
+| 1 TB and more | 64 GB | **256 GB** | 512 GB |
 
-## How it works
+These sizes come from [a simulation](docs/dimensioni.md) of 240 evenings of play. An SSD of its
+own is best. On the one Windows starts from, TyreWarmer takes a quarter at most.
 
-    game -> NTFS -> Microsoft iSCSI initiator -> TyreWarmer -> SSD, or hard drive
+## How it is tested
 
-A service opens the whole hard drive and presents it to Windows again, on the local
-machine only. It works on blocks: of a 100 GB file, only the parts that are read take
-room on the SSD.
+A cache that is wrong once in a million reads is worse than no cache, so most of the work went
+here: random power cuts at every point of a write, SSDs that fail or lie, drives pulled out
+while in use, the disk changed by three different Linux drivers, hours of random requests with
+the program killed now and then. Every block of the test library says what it should contain, so
+a wrong one is noticed without trusting any other copy.
 
-- **Your data is always on the hard drive.** Every write gets there before it is
-  confirmed; the SSD only holds copies. If it dies, nothing is lost.
-- **Unless you ask for speed.** `tyrewarmer fast E: on` confirms writes when they are on
-  the SSD, and moves them to the hard drive in the background. A power cut loses nothing
-  that was flushed. If the SSD dies, the last writes are lost, and the drive is as it was
-  shortly before. `fast E: off` when you copy what you cannot get again.
-- **The hard drive stays a plain NTFS disk**, readable without TyreWarmer.
-- **A virus scan does not empty it.** What is used again is kept; what is read once
-  only competes for the rest.
-- **Old data is never served.** Copies have checksums, and if the drive was used
-  elsewhere the cache starts again from empty.
+    cargo test                   the engine, on Windows and on Linux
+    scripts/torture.sh           power failures, broken SSDs, concurrent requests
+    scripts/soak.sh              hours of it, on real disks
+    scripts/elsewhere.sh         what happens after Linux used the drive
+
+## What comes next
+
+- **A window** for all this: an icon near the clock, a guide for the first time, a switch for
+  fast writes, a button to empty the cache. In progress.
+- **More computers.** So far it has run on one gaming PC and on a virtual machine. That is not
+  enough.
+- **Online games.** The anti-cheat of EA accepts it, up to driving alone. Real matches, and the
+  other anti-cheats, are still to be tried.
+- **A signed program**, or Smart App Control will block it where it is on.
+- **Two SSDs**: a large one for what you read, a fast one for what you write.
+- **Warming up on purpose**: choose a game in the afternoon, and find it ready in the evening.
 
 ## Build
 
     cargo build --release                                     on Windows
     cargo build --release --target x86_64-pc-windows-gnu      from Linux, with mingw-w64
 
-The engine also builds and is tested on Linux: `cargo test`, and `scripts/torture.sh`
-for random power failures, broken SSDs and concurrent requests. `scripts/soak.sh` does it
-for hours on real disks, killing the program now and then, and `scripts/elsewhere.sh`
-checks that nothing old is kept after the NTFS drivers of Linux used the drive.
+## Documents
 
-## Documents (in Italian)
+In Italian, for now:
 
 - [Trying it on a real PC](docs/prova.md)
 - [How large the SSD should be](docs/dimensioni.md)
-- [Design, choices and limits](docs/progetto.md)
+- [Design, choices, limits and measurements](docs/progetto.md)
 
 MIT licence.
