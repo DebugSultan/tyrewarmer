@@ -126,6 +126,8 @@ struct Watcher {
     known: Vec<DiskStatus>,
     drives: Drives,
     homes: Vec<(String, String, Option<Home>)>,
+    /// Which drives were working.
+    ready: Vec<String>,
     update: bool,
 }
 
@@ -134,6 +136,11 @@ pub fn watch(wakes: &Receiver<Wake>, lang: &'static str, post: impl Fn(Event)) {
     let (mut w, mut open, mut look, mut again) = (Watcher::default(), false, true, 0);
     loop {
         let state = w.state(lang, look);
+        let ready: Vec<String> = w.known.iter().filter(|d| d.stats.is_some()).map(|d| d.letters.clone()).collect();
+        if ready != w.ready {
+            // Volumes take a moment to be themselves again.
+            (w.ready, again) = (ready, 3);
+        }
         post(Event::State(Box::new(state)));
         look = false;
         match wakes.recv_timeout(Duration::from_secs(if open { 1 } else { 5 })) {
@@ -142,7 +149,6 @@ pub fn watch(wakes: &Receiver<Wake>, lang: &'static str, post: impl Fn(Event)) {
             Ok(Wake::Done(m)) => {
                 post(Event::State(Box::new(w.state(lang, true))));
                 post(Event::Done(m));
-                // Volumes take a moment to be themselves again.
                 again = 3;
             }
             // Someone may be connecting a drive just to choose it here.

@@ -17,7 +17,7 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::mpsc::{channel, Receiver, Sender},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use web::Page;
 use windows::{
@@ -86,6 +86,8 @@ struct App {
     icon: Cell<Option<bool>>,
     restarted: u32,
     italian: bool,
+    /// Of the file, when it was started.
+    made: Option<SystemTime>,
 }
 
 thread_local!(static APP: OnceCell<App> = const { OnceCell::new() });
@@ -180,7 +182,7 @@ fn start(show: bool) -> io::Result<()> {
                 let _ = PostMessageW(Some(HWND(target as _)), EVENT, WPARAM(0), LPARAM(0));
             });
         });
-        let app = App { tray, window: Cell::default(), page: RefCell::default(), state: RefCell::default(), events, wake, post, jobs: Cell::new(0), icon: Cell::new(None), restarted: RegisterWindowMessageW(w!("TaskbarCreated")), italian };
+        let app = App { tray, window: Cell::default(), page: RefCell::default(), state: RefCell::default(), events, wake, post, jobs: Cell::new(0), icon: Cell::new(None), restarted: RegisterWindowMessageW(w!("TaskbarCreated")), italian, made: made() };
         APP.with(|a| a.set(app).ok().expect("it starts once"));
         if show {
             open()?;
@@ -346,11 +348,9 @@ unsafe extern "system" fn window_procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM
                 a.window.set(HWND::default());
                 let _ = a.wake.send(Wake::Open(false));
             });
-            // Next time the installed one, and this file can be deleted.
-            let (me, installed) = (std::env::current_exe().unwrap_or_default(), install::program());
-            if me != installed && installed.exists() && install::installed() {
-                let _ = Command::new(installed).arg("tray").spawn();
-                quit();
+            // From now on the installed one, and this file can be deleted.
+            if std::env::current_exe().is_ok_and(|me| me != install::program()) || with(App::replaced) {
+                hand_over();
             }
             leave_if_useless();
         }
@@ -445,6 +445,13 @@ fn quit() {
     });
 }
 
+/// Leaves the icon to the program that is installed now.
+fn hand_over() {
+    if install::installed() && Command::new(install::program()).arg("tray").spawn().is_ok() {
+        quit();
+    }
+}
+
 /// With no window and nothing to show, there is no reason to stay.
 fn leave_if_useless() {
     let useless = with(|a| a.window.get().is_invalid() && a.jobs.get() == 0 && a.state.borrow().as_ref().is_some_and(|s| !s.installed || s.running && s.disks.is_empty()));
@@ -465,6 +472,9 @@ fn happened(e: Event) {
             });
             if let Some(p) = page() {
                 p.say(&json);
+            }
+            if with(|a| a.window.get().is_invalid() && a.jobs.get() == 0 && a.state.borrow().as_ref().is_some_and(|s| s.running) && a.replaced()) {
+                hand_over();
             }
             leave_if_useless();
         }
@@ -502,7 +512,17 @@ fn copy(to: &mut [u16], text: &str) {
     }
 }
 
+/// When the file of this program was made.
+fn made() -> Option<SystemTime> {
+    fs::metadata(std::env::current_exe().ok()?).ok()?.modified().ok()
+}
+
 impl App {
+    /// An update put another program where this one was.
+    fn replaced(&self) -> bool {
+        made().is_some_and(|m| Some(m) != self.made)
+    }
+
     fn icon_data(&self) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.tray, uID: 1, ..Default::default() }
     }
