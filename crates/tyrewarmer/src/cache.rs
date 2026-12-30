@@ -1230,9 +1230,21 @@ impl Disk for Cache {
                 }
             }
         }
+        let result = if self.hdd.sorts() { self.hdd.write(offset, data) } else { self.turns.wait(offset, data.len(), || self.hdd.write(offset, data)) };
+        self.stats.written.fetch_add(data.len() as u64, Relaxed);
+        // Only now: the hard drive must not wait for the SSD.
         for (line, old) in old {
             let mut b = Buf::any(self.line_len(line));
+            // Nothing of it is needed if all of it is being written, or if it is not known what is.
+            let useless = {
+                let w = &self.state().writers[&line];
+                result.is_err() || w.spoiled || w.parts.iter().map(|p| p.1 - p.0).sum::<usize>() == b.len()
+            };
             let ok = match old {
+                Old::Copy(slot, ..) if useless => {
+                    self.state().index.unpin(slot);
+                    true
+                }
                 Old::Memory(data, at) => {
                     b.copy_from_slice(&data[at..][..self.line_len(line)]);
                     true
@@ -1248,8 +1260,6 @@ impl Disk for Cache {
             };
             self.state().writers.get_mut(&line).expect("just registered").around.come(ok.then_some(b));
         }
-        let result = if self.hdd.sorts() { self.hdd.write(offset, data) } else { self.turns.wait(offset, data.len(), || self.hdd.write(offset, data)) };
-        self.stats.written.fetch_add(data.len() as u64, Relaxed);
         let mut fresh = Vec::new();
         {
             let mut st = self.state();
