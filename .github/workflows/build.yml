@@ -50,6 +50,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
