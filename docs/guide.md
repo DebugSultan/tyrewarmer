@@ -14,8 +14,8 @@ on few computers.
 ## Turning it on
 Download `tyrewarmer.exe` from the [releases](https://github.com/DebugSultan/tyrewarmer/releases).
 It is not signed yet, so Windows says that it does not know who made it: **More info**, then
-**Run anyway**. To be sure that it is the file built by GitHub from this source, compare its hash
-with the one next to the download:
+**Run anyway**. To check that you have the file that was published, compare its hash with the one
+next to the download:
 
     Get-FileHash tyrewarmer.exe
 
