@@ -10,7 +10,7 @@ THEMES = {
 FONT = "font-family=\"'Segoe UI', Helvetica, Arial, sans-serif\""
 SERIES = [("hdd", "Hard drive alone"), ("first", "First time"), ("then", "After that")]
 
-# Seconds, medians. The conditions are in docs/progetto.md.
+# Seconds, medians. The conditions are in docs/misure.md.
 LOADS = [
     ("F1 24", "a track, from the menu to the wheel", (41.6, 42.8, 16.5)),
 ]

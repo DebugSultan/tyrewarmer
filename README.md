@@ -73,8 +73,8 @@ SSD here was an older one, of 128 GB:
 
 What does not change: the first time is as slow as the hard drive, the processor and the
 graphics card still have their part of the work to do, and a download is as fast as your line.
-All the measurements, with their conditions and the ones that went badly, are in the
-[design document](docs/progetto.md) (in Italian).
+All the numbers, with their conditions and the ones that did not go well, are
+[here](docs/misure.md) (in Italian).
 
 ## How it works
 
@@ -186,8 +186,8 @@ a wrong one is noticed without trusting any other copy.
 
 In Italian, for now:
 
-- [Trying it on a real PC](docs/prova.md)
+- [How to use it, and what to do if something goes wrong](docs/guida.md)
 - [How large the SSD should be](docs/dimensioni.md)
-- [Design, choices, limits and measurements](docs/progetto.md)
+- [Measurements](docs/misure.md)
 
 MIT licence.
