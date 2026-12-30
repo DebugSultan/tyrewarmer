@@ -9,7 +9,7 @@ speed. For Windows 11, with no custom kernel driver.
 > Status: prototype. Tested hard, but on few computers. Do not use it on data you have no
 > copy of.
 
-On a gaming PC with a 1 TB 7200 rpm hard drive and a SATA SSD, reading about 1 GB of each
+On a gaming PC with a 1 TB 7200 rpm hard drive and a 256 GB M.2 SATA SSD, reading about 1 GB of each
 game from cold, 4 files at a time:
 
 | | hard drive | first time | after that |
