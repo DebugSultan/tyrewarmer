@@ -58,6 +58,10 @@ pub enum Request {
     DetachAll { force: bool },
     /// Whether writes go to the SSD first, and how much of it they can take if not the recommended.
     Fast { letter: String, on: bool, size: Option<u64> },
+    /// Forgets all the copies.
+    Empty { letter: String },
+    /// Starts again with a cache of another size, on the same SSD.
+    Resize { letter: String, size: u64, force: bool },
     /// Compares all the copies with the hard drives.
     Check,
     Status,
@@ -73,8 +77,11 @@ pub enum Answer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskStatus {
     pub model: String,
+    pub size: u64,
     pub letters: String,
     pub cache: String,
+    /// Bytes of that file.
+    pub cache_size: u64,
     /// Empty if all is well.
     pub problem: String,
     /// Letters of the volumes whose copies are lost at every restart.

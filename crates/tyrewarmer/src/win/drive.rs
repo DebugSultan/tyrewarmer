@@ -142,10 +142,12 @@ fn path(number: u32) -> String {
 
 impl Drive {
     pub fn get(number: u32) -> io::Result<Self> {
-        let f = open_device(&path(number), FILE_GENERIC_READ.0)?;
+        // Without asking to read it: this way anyone can know what drives there are.
+        let f = open_device(&path(number), 0)?;
         let ([vendor, product, _], bus) = describe(&f)?;
-        let mut length = [0; 8];
-        ioctl(&f, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut length)?;
+        // DISK_GEOMETRY_EX has the size after a DISK_GEOMETRY of 24 bytes.
+        let mut geometry = [0; 512];
+        ioctl(&f, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut geometry)?;
         let mut alignment = [0; 28];
         let sector = if query(&f, StorageAccessAlignmentProperty, &mut alignment).is_ok() { le(&alignment, 16, 4) as u32 } else { 512 };
         let mut seek = [0; 12];
@@ -167,7 +169,7 @@ impl Drive {
                 0 => p[32] == 0x42,
                 _ => DYNAMIC.contains(&le(p, 32, 8)),
             });
-        Ok(Self { number, id, pooled, ours: vendor == OURS, model: format!("{vendor} {product}").trim().to_string(), size: le(&length, 0, 8), sector, rotates, iscsi: bus == BusTypeiScsi.0 as u64, offline })
+        Ok(Self { number, id, pooled, ours: vendor == OURS, model: format!("{vendor} {product}").trim().to_string(), size: le(&geometry, 24, 8), sector, rotates, iscsi: bus == BusTypeiScsi.0 as u64, offline })
     }
 
     /// The drives of this computer, without those we serve.
@@ -535,11 +537,12 @@ pub fn space(p: &str) -> io::Result<(u64, u64)> {
     Ok((free, total))
 }
 
-pub fn file_system(root: &str) -> String {
-    let (root, mut name) = (wide(root), [0u16; 32]);
+/// Label and file system of a volume, empty if it has none.
+pub fn about(root: &str) -> (String, String) {
+    let (root, mut label, mut name) = (wide(root), [0u16; 64], [0u16; 32]);
     // SAFETY: `root` is terminated.
-    match unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut name)) } {
-        Ok(()) => text(&name),
-        Err(_) => String::new(),
+    match unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), Some(&mut label), None, None, None, Some(&mut name)) } {
+        Ok(()) => (text(&label), text(&name)),
+        Err(_) => Default::default(),
     }
 }

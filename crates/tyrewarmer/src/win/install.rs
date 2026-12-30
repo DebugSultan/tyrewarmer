@@ -1,6 +1,6 @@
 //! Installation, and the dialogue with the service manager of Windows.
 
-use super::{error, secure, service, service::log};
+use super::{error, secure, service, service::log, shell};
 use std::{
     ffi::{OsStr, OsString},
     fs, io,
@@ -29,7 +29,8 @@ fn other(e: windows_service::Error) -> io::Error {
     }
 }
 
-fn program() -> PathBuf {
+/// Where the installed copy is.
+pub fn program() -> PathBuf {
     PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into())).join(NAME).join("tyrewarmer.exe")
 }
 
@@ -68,7 +69,9 @@ pub fn install() -> io::Result<()> {
             if s.query_status().map_err(other)?.current_state == ServiceState::Stopped {
                 s.start::<&OsStr>(&[]).map_err(other)?;
             }
-            return started(s);
+            started(s)?;
+            shell::integrate(&target);
+            return Ok(());
         }
         stop(s)?;
     }
@@ -77,6 +80,8 @@ pub fn install() -> io::Result<()> {
     start_initiator()?;
     if me != target {
         secure::folder(target.parent().unwrap(), secure::READABLE)?;
+        // It may be the one with the icon near the clock.
+        shell::put_aside(&target);
         fs::copy(&me, &target)?;
     }
     let info = ServiceInfo {
@@ -104,7 +109,9 @@ pub fn install() -> io::Result<()> {
     s.set_failure_actions_on_non_crash_failures(true).map_err(other)?;
     super::settle();
     s.start::<&OsStr>(&[]).map_err(other)?;
-    started(&s)
+    started(&s)?;
+    shell::integrate(&program());
+    Ok(())
 }
 
 fn started(s: &Service) -> io::Result<()> {
@@ -137,9 +144,13 @@ pub fn uninstall() -> io::Result<()> {
         set_start(&manager.open_service(INITIATOR, ServiceAccess::CHANGE_CONFIG).map_err(other)?, true)?;
     }
     let _ = fs::remove_dir_all(service::data_folder());
-    if std::env::current_exe()? != program() {
-        let _ = fs::remove_dir_all(program().parent().unwrap());
+    shell::forget();
+    // The window may be open, and this program may be the installed one.
+    let folder = program().parent().unwrap().to_path_buf();
+    for f in fs::read_dir(&folder).into_iter().flatten().flatten() {
+        shell::put_aside(&f.path());
     }
+    let _ = fs::remove_dir(folder);
     Ok(())
 }
 

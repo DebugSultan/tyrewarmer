@@ -19,7 +19,8 @@ use windows::{
         Security::{Authorization::*, *},
         Storage::FileSystem::*,
         System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
+        System::Pipes::ImpersonateNamedPipeClient,
+        System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
     },
 };
 
@@ -131,6 +132,37 @@ pub fn enable_privilege(name: PCWSTR) -> io::Result<()> {
         let _ = CloseHandle(token);
         Ok(r?)
     }
+}
+
+/// Whether who is at the other end of a pipe is one of the administrators, even if working without
+/// their rights now, as Windows does until it asks. To be called after reading from it.
+pub fn is_administrators(pipe: &fs::File) -> bool {
+    let groups = || -> io::Result<Vec<u64>> {
+        // SAFETY: the token is closed at the end. The buffer is as long as stated, and aligned.
+        unsafe {
+            ImpersonateNamedPipeClient(HANDLE(pipe.as_raw_handle()))?;
+            let mut token = HANDLE::default();
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+            // Nothing else may be done as someone else.
+            RevertToSelf()?;
+            opened?;
+            let mut size = 0;
+            let _ = GetTokenInformation(token, TokenGroups, None, 0, &mut size);
+            let mut buf = vec![0u64; size as usize / 8 + 1];
+            let got = GetTokenInformation(token, TokenGroups, Some(buf.as_mut_ptr().cast()), size, &mut size);
+            let _ = CloseHandle(token);
+            got?;
+            Ok(buf)
+        }
+    };
+    groups().is_ok_and(|buf| {
+        // SAFETY: Windows filled it with a count and as many entries, which point inside of it.
+        unsafe {
+            let g = buf.as_ptr().cast::<TOKEN_GROUPS>();
+            let all = std::slice::from_raw_parts((&raw const (*g).Groups).cast::<SID_AND_ATTRIBUTES>(), (*g).GroupCount as usize);
+            all.iter().any(|s| IsWellKnownSid(s.Sid, WinBuiltinAdministratorsSid).as_bool())
+        }
+    })
 }
 
 /// Creates the file for the copies, without the hours it would take to fill it with zeros. What

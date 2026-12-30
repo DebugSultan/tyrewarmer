@@ -6,9 +6,15 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    use tyrewarmer::win::pipe;
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // Started by the window, that wants to know how it goes.
+    if args.len() > 2 && args[args.len() - 2] == "--tell" {
+        let _ = pipe::tell(&args[args.len() - 1]);
+        args.truncate(args.len() - 2);
+    }
     if let Err(e) = cli::run(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
-        eprintln!("{e}");
+        pipe::complain(&e.to_string());
         std::process::exit(1);
     }
 }
@@ -21,7 +27,7 @@ mod cli {
         sizing::{advice, human, parse},
         win::{
             drive::{letters, Drive},
-            error, install, pipe, service,
+            error, install, pipe, service, window,
         },
     };
 
@@ -36,9 +42,13 @@ mod cli {
                                              good to install games. If the SSD dies, the last
                                              writes are lost
   tyrewarmer fast <E:> off                   write everything to the drive first
+  tyrewarmer empty <E:>                      forget all the copies
+  tyrewarmer resize <E:> <size> [--force]    change the size of the cache, that starts from empty
   tyrewarmer check                           compare every copy with the hard drive (minutes)
   tyrewarmer detach <E:> [--force]           back to the drive alone; nothing is lost
   tyrewarmer uninstall [--force]             detach everything and remove TyreWarmer
+
+  tyrewarmer window                          open the window, where most of this can be done
 
 With --force it is done even if some program is using the drive: what it did not write yet is lost.
 
@@ -48,7 +58,12 @@ Run it from a terminal opened as administrator.";
         let force = args.contains(&"--force");
         let plain: Vec<&str> = args.iter().copied().filter(|a| *a != "--force").collect();
         match plain[..] {
+            // Not from a terminal: someone opened the program.
+            [] if !window::in_terminal() => window::run(true),
+            ["window"] => window::run(true),
+            ["tray"] => window::run(false),
             ["service"] => install::dispatch(),
+            ["install"] => install::install(),
             ["drives"] => {
                 drives();
                 Ok(())
@@ -65,6 +80,8 @@ Run it from a terminal opened as administrator.";
                 ask(&Request::Fast { letter: letter.into(), on: false, size: None })?;
                 follow(letter)
             }
+            ["empty", letter] => ask(&Request::Empty { letter: letter.into() }),
+            ["resize", letter, size] => resize(letter, size_of(size)?, force),
             ["status"] => ask(&Request::Status),
             ["check"] => ask(&Request::Check),
             ["uninstall"] => {
@@ -79,7 +96,7 @@ Run it from a terminal opened as administrator.";
                     ask(&Request::DetachAll { force })?;
                 }
                 install::uninstall()?;
-                println!("TyreWarmer was removed");
+                pipe::say("TyreWarmer was removed");
                 Ok(())
             }
             _ => {
@@ -92,6 +109,14 @@ Run it from a terminal opened as administrator.";
     fn attach(hdd: &str, ssd: &str, size: Option<u64>, force: bool) -> io::Result<()> {
         install::install()?;
         ask(&Request::Attach { letter: hdd.into(), cache: ssd.into(), size, force })
+    }
+
+    fn resize(letter: &str, size: u64, force: bool) -> io::Result<()> {
+        // It is turned off to empty what waits.
+        let fast = status()?.iter().any(|d| is(d, letter) && d.waiting.is_some_and(|w| !w.leaving));
+        settle(Some(letter), force)?;
+        ask(&Request::Resize { letter: letter.into(), size, force })?;
+        if fast { ask(&Request::Fast { letter: letter.into(), on: true, size: None }) } else { Ok(()) }
     }
 
     fn size_of(text: &str) -> io::Result<u64> {
@@ -129,7 +154,7 @@ Run it from a terminal opened as administrator.";
         let mut told = String::new();
         loop {
             let Some(w) = status()?.iter().find(|d| is(d, letter)).and_then(|d| d.waiting) else {
-                println!("{letter} everything is on the hard drive");
+                pipe::say(&format!("{letter} everything is on the hard drive"));
                 return Ok(());
             };
             if w.stuck {
@@ -137,7 +162,7 @@ Run it from a terminal opened as administrator.";
             }
             let now = human(w.bytes);
             if now != told {
-                println!("{letter} {now} to go");
+                pipe::say(&format!("{letter} {now} to go"));
                 told = now;
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -153,7 +178,7 @@ Run it from a terminal opened as administrator.";
             return Err(error(format!("the service is not running: {why}\nTo have the drives back without it: tyrewarmer uninstall --force")));
         }
         match pipe::ask(r, Duration::from_secs(5))? {
-            Answer::Done(m) => println!("{m}"),
+            Answer::Done(m) => pipe::say(&m),
             Answer::Failed(m) => return Err(error(m)),
             Answer::Status(s) if s.is_empty() => println!("nothing is attached yet"),
             Answer::Status(s) => s.iter().for_each(show),

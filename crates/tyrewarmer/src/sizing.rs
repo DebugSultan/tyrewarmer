@@ -1,6 +1,9 @@
 //! How much SSD a hard drive needs.
 
 const GB: u64 = 1 << 30;
+/// Left free on the volume of the copies, so that Windows and programs do not suffer. On an SSD of
+/// its own there is nothing else to leave room for.
+const SPARE: u64 = 10 * GB;
 
 /// What a drive needs, in GB, from the simulation in `examples/sizing.rs`.
 pub struct Advice {
@@ -27,9 +30,22 @@ pub fn recommended(hdd: u64) -> u64 {
     advice(hdd).best * GB
 }
 
-/// Most that may be taken from the SSD Windows runs from: a quarter of it.
-pub fn most_on_system_disk(ssd: u64) -> u64 {
-    ssd / 4
+/// How much of an SSD the cache may take, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Room {
+    /// What is taken if nobody says otherwise.
+    pub good: u64,
+    /// Beyond this it is refused.
+    pub most: u64,
+}
+
+/// `ssd` and `free` are the size of the SSD and the free part of the volume; `system` if Windows runs
+/// from it.
+pub fn room(hdd: u64, ssd: u64, free: u64, system: bool) -> Room {
+    let most = free.saturating_sub(if system { SPARE } else { SPARE / 40 }) >> 20 << 20;
+    // Windows needs the rest more than the cache does, and both wear the SSD.
+    let share = if system { ssd / 4 } else { u64::MAX };
+    Room { good: recommended(hdd).min(share).min(most) >> 20 << 20, most }
 }
 
 pub fn human(bytes: u64) -> String {
@@ -58,6 +74,33 @@ pub fn parse(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ssd_of_its_own_can_be_filled() {
+        let r = room(1000 * GB, 128 * GB, 120 * GB, false);
+        assert_eq!((r.good, r.most), (120 * GB - SPARE / 40, 120 * GB - SPARE / 40));
+        // More than what helps is taken only if asked for.
+        let r = room(1000 * GB, 1000 * GB, 990 * GB, false);
+        assert_eq!((r.good, r.most), (256 * GB, 990 * GB - SPARE / 40));
+    }
+
+    #[test]
+    fn on_the_ssd_of_windows_a_quarter_is_suggested_and_more_is_possible() {
+        let r = room(1000 * GB, 500 * GB, 400 * GB, true);
+        assert_eq!((r.good, r.most), (125 * GB, 390 * GB));
+        let r = room(1000 * GB, 2000 * GB, 1500 * GB, true);
+        assert_eq!((r.good, r.most), (256 * GB, 1490 * GB), "on a large one what helps is less than a quarter");
+        let r = room(1000 * GB, 500 * GB, 60 * GB, true);
+        assert_eq!((r.good, r.most), (50 * GB, 50 * GB), "Windows keeps some free room");
+        let r = room(1000 * GB, 500 * GB, 5 * GB, true);
+        assert_eq!((r.good, r.most), (0, 0));
+    }
+
+    #[test]
+    fn sizes_are_whole_mebibytes() {
+        let r = room(1000 * GB, 500 * GB + 4096, 100 * GB + 12345, false);
+        assert_eq!((r.good % (1 << 20), r.most % (1 << 20)), (0, 0));
+    }
 
     #[test]
     fn reads_sizes() {

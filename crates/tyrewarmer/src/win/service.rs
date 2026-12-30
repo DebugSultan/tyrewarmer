@@ -45,8 +45,6 @@ const LETTERS: Duration = Duration::from_secs(10);
 const ATTEMPTS: u32 = 3;
 /// How long to wait for the programs that look at the disk while it goes away.
 const PATIENT: Duration = Duration::from_secs(30);
-/// Left free on the volume of the copies, so that Windows and programs do not suffer.
-const SPARE: u64 = 10 << 30;
 const MIN_CACHE: u64 = 1 << 30;
 
 pub fn data_folder() -> PathBuf {
@@ -564,6 +562,12 @@ impl Service {
                 log(format!("commands are not available: {e}"));
             }
         });
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = pipe::serve_window(|r| me.answer(r)) {
+                log(format!("the window will not work: {e}"));
+            }
+        });
         let mut stopping = self.stopping.lock().unwrap();
         while !*stopping {
             drop(stopping);
@@ -656,6 +660,8 @@ impl Service {
             Request::DetachAll { force } => self.detach(None, force),
             Request::Check => self.check_copies(),
             Request::Fast { letter, on, size } => self.fast(&letter, on, size),
+            Request::Empty { letter } => self.empty(&letter),
+            Request::Resize { letter, size, force } => self.resize(&letter, size, force),
         };
         match done {
             Ok(m) => Answer::Done(m),
@@ -671,28 +677,14 @@ impl Service {
             return Err(error(format!("{letter} already uses TyreWarmer")));
         }
         let refuse = |why: &str| Err(error(format!("{letter} cannot be used: {why}")));
-        if system_drives()?.contains(&number) {
-            return refuse("Windows starts from that drive or keeps its paging file there");
-        }
-        if d.iscsi {
-            return refuse("it is a network disk");
-        }
-        if d.id.is_empty() {
-            return refuse("it has no partition table");
-        }
-        if d.pooled {
-            return refuse("it is a dynamic disk or part of a storage pool");
-        }
-        if d.sector != 512 {
-            return refuse("its sectors are not of 512 bytes");
-        }
-        if d.rotates == Some(false) {
-            return refuse("it is already an SSD");
+        if let Some(why) = unfit(&d, &system_drives()?) {
+            return refuse(why);
         }
         if slots.iter().any(|s| s.entry.id == d.id) || Drive::list().iter().filter(|x| x.id == d.id).count() > 1 {
             return refuse("another drive has the same identity, like a clone would");
         }
-        let (path, size) = place_cache(number, d.size, cache, size)?.for_drive(&d.id);
+        let Place { folder, size, better } = place_cache(number, d.size, cache, size, 0)?;
+        let path = folder.join(format!("{}.cache", d.id));
         secure::create_cache_file(&path, size)?;
         let port = port::reserve(FIRST_PORT).inspect_err(|_| drop(fs::remove_file(&path)))?;
         let entry = Entry { id: d.id, size: d.size, model: d.model, number, volumes: drive::lettered(number).unwrap_or_default(), away: false, cache: path.display().to_string(), port, fast: None, leaving: false };
@@ -718,7 +710,30 @@ impl Service {
         self.look(&slots);
         let least = sizing::advice(entry.size).least;
         let small = if size < least << 30 { format!("\nThat is little for this drive: with less than {least} GB, what one game reads may not fit") } else { String::new() };
-        Ok(format!("{} now uses {} of {} as a cache{small}", entry.letters(), human(size), cache))
+        let much = better.map_or(String::new(), |b| format!("\nThat is a lot for the SSD Windows runs from: {} would leave it more room, and wear it less", human(b)));
+        Ok(format!("{} now uses {} of {} as a cache{small}{much}", entry.letters(), human(size), cache))
+    }
+
+    fn empty(&self, letter: &str) -> io::Result<String> {
+        let slots = self.slots.lock().unwrap();
+        let s = slots.iter().find(|s| s.has(letter)).ok_or_else(|| error(format!("{letter} does not use TyreWarmer")))?;
+        let Some(served) = &s.served else { return Err(error(format!("{letter} is not working now: {}", s.problem))) };
+        served.cache.empty();
+        log(format!("{}: emptied on request", s.entry.model));
+        self.look(&slots);
+        Ok(format!("{letter} the cache is empty. What you use from now on is copied again"))
+    }
+
+    fn resize(&self, letter: &str, size: u64, force: bool) -> io::Result<String> {
+        let (cache, hdd, old) = {
+            let slots = self.slots.lock().unwrap();
+            let s = slots.iter().find(|s| s.has(letter)).ok_or_else(|| error(format!("{letter} does not use TyreWarmer")))?;
+            (s.entry.cache[..2].to_string(), (s.entry.number, s.entry.size), fs::metadata(&s.entry.cache).map_or(0, |m| m.len()))
+        };
+        // Known before the drive is touched. The room of the old one comes back.
+        place_cache(hdd.0, hdd.1, &cache, Some(size), old)?;
+        self.detach(Some(letter), force)?;
+        self.attach(letter, &cache, Some(size), force).map_err(|e| error(format!("{letter} works on its own now, without a cache: {e}")))
     }
 
     fn check_copies(&self) -> io::Result<String> {
@@ -864,7 +879,7 @@ impl Slot {
     }
     fn status(&self) -> DiskStatus {
         let forgotten: Vec<String> = self.served.iter().flat_map(|s| s.volumes()).filter(|(_, kept)| !kept).map(|(v, _)| v.letter).collect();
-        DiskStatus { model: self.entry.model.clone(), letters: self.letters(), cache: self.entry.cache.clone(), problem: self.problem.clone(), forgotten: forgotten.join(" "), stats: self.served.as_ref().map(|s| s.cache.stats()), waiting: self.served.as_ref().and_then(|s| s.behind.waiting()) }
+        DiskStatus { model: self.entry.model.clone(), size: self.entry.size, letters: self.letters(), cache: self.entry.cache.clone(), cache_size: self.served.as_ref().map_or(0, |s| s.cache.ssd().len()), problem: self.problem.clone(), forgotten: forgotten.join(" "), stats: self.served.as_ref().map(|s| s.cache.stats()), waiting: self.served.as_ref().and_then(|s| s.behind.waiting()) }
     }
 }
 
@@ -875,8 +890,21 @@ fn one_drive(v: &Volume) -> io::Result<u32> {
     }
 }
 
+/// Why a drive cannot be made quicker, if so. `system` are the drives of Windows.
+pub fn unfit(d: &Drive, system: &[u32]) -> Option<&'static str> {
+    Some(match d {
+        _ if system.contains(&d.number) => "Windows starts from that drive or keeps its paging file there",
+        d if d.iscsi => "it is a network disk",
+        d if d.id.is_empty() => "it has no partition table",
+        d if d.pooled => "it is a dynamic disk or part of a storage pool",
+        d if d.sector != 512 => "its sectors are not of 512 bytes",
+        d if d.rotates == Some(false) => "it is already an SSD",
+        _ => return None,
+    })
+}
+
 /// Drives Windows cannot do without.
-fn system_drives() -> io::Result<Vec<u32>> {
+pub fn system_drives() -> io::Result<Vec<u32>> {
     let volumes = Volume::list();
     let mut letters = vec![std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())];
     letters.extend(super::paging_files().iter().filter_map(|p| p.trim_start_matches(r"\??\").get(..2).map(str::to_string)));
@@ -891,16 +919,13 @@ fn system_drives() -> io::Result<Vec<u32>> {
 struct Place {
     folder: PathBuf,
     size: u64,
+    /// The suggested one, if this takes more than that from the SSD of Windows.
+    better: Option<u64>,
 }
 
-impl Place {
-    fn for_drive(self, id: &str) -> (PathBuf, u64) {
-        (self.folder.join(format!("{id}.cache")), self.size)
-    }
-}
-
-/// Checks where the copies would go, and how much room they get.
-fn place_cache(hdd: u32, hdd_size: u64, letter: &str, size: Option<u64>) -> io::Result<Place> {
+/// Checks where the copies would go, and how much room they get. `back` is what the cache that is
+/// there now gives back.
+fn place_cache(hdd: u32, hdd_size: u64, letter: &str, size: Option<u64>, back: u64) -> io::Result<Place> {
     let v = Volume::with_letter(letter)?;
     let ssd = Drive::get(one_drive(&v)?)?;
     let refuse = |why: String| Err(error(format!("{} cannot hold the cache: {why}", v.letter)));
@@ -914,26 +939,21 @@ fn place_cache(hdd: u32, hdd_size: u64, letter: &str, size: Option<u64>) -> io::
         return refuse("it is on a hard drive, not on an SSD".into());
     }
     let root = format!(r"{}\", v.letter);
-    if drive::file_system(&root) != "NTFS" {
+    if drive::about(&root).1 != "NTFS" {
         return refuse("it is not formatted as NTFS".into());
     }
     // Perhaps a cache was deleted just now.
     let _ = v.flush();
     let (free, _) = drive::space(&root)?;
     let system = system_drives()?.contains(&ssd.number);
-    // On an SSD of its own there is nothing else to leave room for.
-    let mut most = free.saturating_sub(if system { SPARE } else { SPARE / 40 });
-    let mut why = format!("{} are free", human(free));
-    if system && sizing::most_on_system_disk(ssd.size) < most {
-        most = sizing::most_on_system_disk(ssd.size);
-        why = format!("Windows runs from that SSD, and at most a quarter of its {} may be used", human(ssd.size));
-    }
-    let wanted = size.unwrap_or_else(|| sizing::recommended(hdd_size).min(most)) >> 20 << 20;
-    if wanted > most {
-        return refuse(format!("{} are too many: {why}", human(wanted)));
+    let room = sizing::room(hdd_size, ssd.size, free + back, system);
+    let wanted = size.unwrap_or(room.good) >> 20 << 20;
+    let why = || format!("{} are free{}", human(free + back), if system { ", and Windows needs some of them" } else { "" });
+    if wanted > room.most {
+        return refuse(format!("{} are too many: {}", human(wanted), why()));
     }
     if wanted < MIN_CACHE {
-        return refuse(format!("{} are too few: {why}", human(wanted)));
+        return refuse(format!("{} are too few: {}", human(wanted), why()));
     }
-    Ok(Place { folder: PathBuf::from(root).join("TyreWarmer"), size: wanted })
+    Ok(Place { folder: PathBuf::from(root).join("TyreWarmer"), size: wanted, better: (system && wanted > room.good).then_some(room.good) })
 }
