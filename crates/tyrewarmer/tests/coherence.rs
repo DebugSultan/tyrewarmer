@@ -122,6 +122,7 @@ fn random_use_with_power_failures() {
                     18 => drop(m.cache.maintain(Duration::ZERO)),
                     // Seldom, or there would never be many copies.
                     _ if rng.below(20) == 0 => m.cache.empty(),
+                    _ if rng.below(4) == 0 => m.cache.rest(Duration::from_secs(if rng.below(3) == 0 { 600 } else { 0 })),
                     _ => drop(m.cache.flush()),
                 }
                 if m.hdd.power.0.load(SeqCst) <= 0 {
@@ -257,9 +258,10 @@ fn emptied_on_request_it_starts_again_as_new() {
     assert_eq!((s.used, s.ssd_read, s.hdd_read, s.stored), (0, 0, 0, 0), "nothing is left, not even the counts");
     m.compare("emptied");
     m.cache.settle();
-    // Except what was read ahead, that may be there already when its turn comes.
+    // What is read ahead may be on the SSD already when its turn comes, but nothing older can.
     let s = m.cache.stats();
-    assert!(s.hdd_read > HDD as u64 * 3 / 4, "{} bytes came from the drive", s.hdd_read);
+    assert_eq!(s.hdd_read + s.ssd_read, HDD as u64);
+    assert!(s.hdd_read > 0 && s.ssd_read <= s.stored, "{} bytes came from the SSD, {} were copied", s.ssd_read, s.stored);
     m.compare("full again");
     assert_eq!(m.cache.stats().hdd_read, s.hdd_read);
     m.cache.empty();
@@ -269,6 +271,44 @@ fn emptied_on_request_it_starts_again_as_new() {
     let Start::Kept { lines, clean: true } = m.start else { panic!("{:?}", m.start) };
     assert!(lines < 100, "{lines} lines came back");
     m.compare("emptied and restarted");
+}
+
+#[test]
+fn at_rest_it_leaves_the_drive_alone() {
+    let (hdd, ssd) = warm(&mut Rng(3));
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.compare("before");
+    m.cache.settle();
+    let s = m.cache.stats();
+    m.cache.rest(Duration::from_secs(600));
+    m.compare("at rest");
+    m.cache.settle();
+    let r = m.cache.stats();
+    assert_eq!((r.ssd_read, r.stored, r.used), (s.ssd_read, s.stored, s.used), "the SSD was used");
+    assert_eq!(r.hdd_read - s.hdd_read, HDD as u64);
+    // The copy of what is written now must not come back.
+    m.cache.write(25 * MB as u64 + 512, &vec![7; 300 * 1024]).unwrap();
+    m.cache.rest(Duration::ZERO);
+    m.compare("awake");
+    assert!(m.cache.stats().ssd_read > r.ssd_read + HDD as u64 / 2, "the copies were lost");
+    let (hdd, ssd) = m.close();
+    Machine::boot(hdd, ssd, i64::MAX).unwrap().compare("restarted");
+}
+
+/// Who asked for it can die in the meantime.
+#[test]
+fn a_rest_ends_by_itself() {
+    let (hdd, ssd) = warm(&mut Rng(3));
+    let m = Machine::boot(hdd, ssd, i64::MAX).unwrap();
+    m.compare("before");
+    m.cache.rest(Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(60));
+    let before = m.cache.stats().ssd_read;
+    m.compare("after");
+    assert!(m.cache.stats().ssd_read > before);
+    m.cache.rest(Duration::from_secs(600));
+    let (hdd, ssd) = m.close();
+    assert!(matches!(Machine::boot(hdd, ssd, i64::MAX).unwrap().start, Start::Kept { clean: true, .. }));
 }
 
 #[test]

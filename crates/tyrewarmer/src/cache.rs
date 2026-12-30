@@ -110,6 +110,8 @@ pub struct Cache {
     witness: Mutex<Witness>,
     /// Set when the SSD fails: from then on only the hard drive is used.
     broken: AtomicBool,
+    /// Until when only the hard drive is used, because someone asked: see [`Cache::rest`].
+    rest: Mutex<Option<Instant>>,
     turns: Turns,
     /// Where the content of the files is, in order. Only a hint: it gets old.
     files: OnceLock<Vec<Run>>,
@@ -410,6 +412,7 @@ impl Cache {
             marks: Mutex::new(Marks { bits: marks, regions }),
             witness: Mutex::new(witness),
             broken: AtomicBool::new(false),
+            rest: Mutex::default(),
             turns: Turns::default(),
             files: OnceLock::new(),
             memory,
@@ -547,6 +550,18 @@ impl Cache {
         // Seen by nobody in between, or some would count what is not there any more.
         let c = &self.stats;
         [&c.ssd_read, &c.hdd_read, &c.written, &c.stored, &c.skipped, &c.damaged].iter().for_each(|n| n.store(0, Relaxed));
+    }
+
+    /// For this long the drive is read as if there was no cache, to see how it does alone. The copies
+    /// are kept, and stay right. It ends by itself, in case nobody asks for that.
+    pub fn rest(&self, time: Duration) {
+        *self.rest.lock().unwrap() = Some(Instant::now() + time).filter(|_| !time.is_zero());
+    }
+
+    fn at_rest(&self) -> bool {
+        let mut rest = self.rest.lock().unwrap();
+        *rest = rest.filter(|end| Instant::now() < *end);
+        rest.is_some()
     }
 
     /// Where the copies are.
@@ -1344,7 +1359,7 @@ impl Cache {
         if buf.is_empty() {
             return Ok(());
         }
-        if !self.working() {
+        if !self.working() || self.at_rest() {
             stats.hdd_read.fetch_add(buf.len() as u64, Relaxed);
             return self.hdd.read(offset, buf);
         }
