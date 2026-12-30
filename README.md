@@ -15,7 +15,7 @@ It is free, open source (MIT), written in Rust, and it installs no kernel driver
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/loading-dark.svg">
-  <img src="docs/img/loading-light.svg" alt="Loading times with the hard drive alone, the first time with TyreWarmer, and after that. The numbers are in the table below.">
+  <img src="docs/img/loading-light.svg" alt="Loading times with the hard drive alone, the first time with TyreWarmer, and from the second time on. The numbers are in the table below.">
 </picture>
 
 ## Why
@@ -53,16 +53,16 @@ rounds that were all alike:
 | | loading the map | from the desktop to the car | read from the hard drive |
 |---|---|---|---|
 | hard drive alone | 45.3 s | 86.7 s | 3.2 GB |
-| first time | 51.3 s | 89.7 s | 4.8 GB |
-| **after that** | **31.0 s** | **52.8 s** | **2 MB** |
+| first time with TyreWarmer | 51.3 s | 89.7 s | 4.8 GB |
+| **from the second time on** | **31.0 s** | **52.8 s** | **2 MB** |
 
 **Loading a track in F1 24**, timed by hand, one run for each:
 
 | | to the main menu | loading the track | read from the hard drive |
 |---|---|---|---|
 | hard drive alone | 70.5 s | 41.6 s | 4.7 GB |
-| first time | 66.5 s | 42.8 s | 4.4 GB |
-| **after that** | **53.6 s** | **16.5 s** | **0.1 GB** |
+| first time with TyreWarmer | 66.5 s | 42.8 s | 4.4 GB |
+| **from the second time on** | **53.6 s** | **16.5 s** | **0.1 GB** |
 <!-- /loads -->
 
 **Reading the files of five games**, always the same ones, median of three different parts. The
@@ -70,7 +70,7 @@ SSD here was an older one, of 128 GB:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/reading-dark.svg">
-  <img src="docs/img/reading-light.svg" alt="Seconds to read about 1 GB of five games. Hard drive alone: 15 to 28. First time: 10 to 17. After that: 4 to 8.">
+  <img src="docs/img/reading-light.svg" alt="Seconds to read about 1 GB of five games. Hard drive alone: 15 to 28. First time with TyreWarmer: 10 to 17. From the second time on: 4 to 8.">
 </picture>
 
 **Writing a game to the hard drive** goes through the SSD too, if you turn on fast writes:
@@ -219,6 +219,12 @@ a wrong one is noticed without trusting any other copy.
 - **A signed program**, or Smart App Control will block it where it is on.
 - **Two SSDs**: a large one for what you read, a fast one for what you write.
 - **Warming up on purpose**: choose a game in the afternoon, and find it ready in the evening.
+
+## Support the project
+
+TyreWarmer is free. If it saved you the price of a large SSD, you can
+[feed the laser chicken with PayPal](https://www.paypal.com/donate/?hosted_button_id=QXCBJ2ZUNCBQG).
+[Your numbers](#your-numbers) help just as much, and cost nothing.
 
 ## Build
 

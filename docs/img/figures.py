@@ -8,9 +8,9 @@ THEMES = {
     "dark": dict(ink="#e6e9ee", soft="#9aa3ae", line="#333a44", hdd="#338ced", first="#00a888", then="#d28e05"),
 }
 FONT = "font-family=\"'Segoe UI', Helvetica, Arial, sans-serif\""
-SERIES = [("hdd", "Hard drive alone"), ("first", "First time"), ("then", "After that")]
+SERIES = [("hdd", "Hard drive alone"), ("first", "First time with TyreWarmer"), ("then", "From the second time on")]
 
-# Seconds, medians. The conditions are in docs/misure.md.
+# Seconds, medians. The conditions are in docs/measurements.md.
 LOADS = [
     ("BeamNG.drive", "from the desktop to the car, on a map", (86.7, 89.7, 52.8)),
     ("F1 24", "a track, from the menu to the wheel", (41.6, 42.8, 16.5)),
@@ -61,7 +61,7 @@ def chart(name, title, rows, left, thick, gap, t, theme):
             out += [bar(left, y, w, thick, t[key]), text(round(left + w + 8, 1), y + thick / 2 + 5, f"{v:.1f} s", 14, t["ink"], 600 if key == "then" else 400)]
             y += thick + 2
         y += gap - 2
-    said = "; ".join(f"{label}: " + ", ".join(f"{n.lower()} {v:.1f} seconds" for (_, n), v in zip(SERIES, values)) for label, _, values in rows)
+    said = "; ".join(f"{label}: " + ", ".join(f"{n[0].lower() + n[1:]} {v:.1f} seconds" for (_, n), v in zip(SERIES, values)) for label, _, values in rows)
     svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="img" aria-label="{title}. {said}">' + "".join(out) + "</svg>\n"
     (HERE / f"{name}-{theme}.svg").write_text(svg, encoding="utf-8")
 

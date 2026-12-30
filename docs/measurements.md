@@ -16,11 +16,11 @@ map, and reads the times in the log of the game. Median of three rounds of the t
 | | until the map starts loading | loading the map | until you can drive | from the hard drive |
 |---|---|---|---|---|
 | hard drive alone | 35.9 s | 45.3 s | 86.7 s | 3.2 GB |
-| first time | 33.1 s | 51.3 s | 89.7 s | 4.8 GB |
-| **after that** | **18.2 s** | **31.0 s** | **52.8 s** | 0.002 GB |
+| first time with TyreWarmer | 33.1 s | 51.3 s | 89.7 s | 4.8 GB |
+| **from the second time on** | **18.2 s** | **31.0 s** | **52.8 s** | 0.002 GB |
 
 The three rounds, until you can drive: 93.7, 86.6 and 86.7 s with the hard drive alone, 92.8,
-89.7 and 89.1 s the first time, 52.4, 52.9 and 52.8 s after that. The first time is a little
+89.7 and 89.1 s the first time, 52.4, 52.9 and 52.8 s from the second time on. The first time is a little
 slower than the hard drive alone, because TyreWarmer reads ahead more than the game asks for.
 
 **F1 24**, a track. One round, timed by hand by who was playing:
@@ -28,15 +28,15 @@ slower than the hard drive alone, because TyreWarmer reads ahead more than the g
 | | to the main menu | loading the track | read in all | from the hard drive |
 |---|---|---|---|---|
 | hard drive alone | 70.5 s | 41.6 s | 4.7 GB | 4.7 GB |
-| first time | 66.5 s | 42.8 s | 4.6 GB | 4.4 GB |
-| **after that** | **53.6 s** | **16.5 s** | 4.5 GB | 0.1 GB |
+| first time with TyreWarmer | 66.5 s | 42.8 s | 4.6 GB | 4.4 GB |
+| **from the second time on** | **53.6 s** | **16.5 s** | 4.5 GB | 0.1 GB |
 
 ## Reading the files of the games
 
 About 1 GB of whole files for each game, always the same ones. Median of three different parts.
 Here the cache was on an older and slower SATA SSD, of 128 GB.
 
-| 4 files at a time | hard drive alone | first time | after that |
+| 4 files at a time | hard drive alone | first time with TyreWarmer | from the second time on |
 |---|---|---|---|
 | Assetto Corsa (890 files) | 23.1 s | 14.5 s | 5.2 s |
 | BeamNG.drive (1,316) | 28.0 s | 16.1 s | 7.0 s |
@@ -44,7 +44,7 @@ Here the cache was on an older and slower SATA SSD, of 128 GB.
 | DiRT Rally (309) | 15.2 s | 10.3 s | 4.2 s |
 | Euro Truck Simulator 2 (16) | 19.4 s | 9.9 s | 4.4 s |
 
-| one file at a time | hard drive alone | first time | after that |
+| one file at a time | hard drive alone | first time with TyreWarmer | from the second time on |
 |---|---|---|---|
 | Assetto Corsa | 18.9 s | 18.3 s | 10.2 s |
 | BeamNG.drive | 18.5 s | 16.6 s | 9.5 s |

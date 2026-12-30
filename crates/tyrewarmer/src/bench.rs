@@ -233,8 +233,8 @@ impl Report {
         for r in &self.rounds {
             let name = match r.kind {
                 Kind::Alone => "hard drive alone",
-                Kind::First => "first time",
-                Kind::After => "after that",
+                Kind::First => "first time with TyreWarmer",
+                Kind::After => "from the second time on",
             };
             let s = r.seconds();
             let _ = writeln!(t, "| {name} | {s:.1} s | {:.0} MB/s |", 1024.0 / s.max(1e-9));
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn the_report_has_what_is_needed_to_compare() {
         let t = report().markdown();
-        for part in ["| hard drive alone | 24.0 s | 43 MB/s |", "| first time | 15.0 s | 68 MB/s |", "| after that | 5.0 s | 205 MB/s |", "4.8 times", "99% from the SSD", "assettocorsa", "3 parts of 512 MB", "ST1000DM010-2EP102, 931.5 GB, 45% full", "AirDisk 256GB SSD, 238.0 GB of cache", "AMD Ryzen 5 2600 Six-Core Processor, 16 GB of memory", "Windows 11 26H2", env!("CARGO_PKG_VERSION")] {
+        for part in ["| hard drive alone | 24.0 s | 43 MB/s |", "| first time with TyreWarmer | 15.0 s | 68 MB/s |", "| from the second time on | 5.0 s | 205 MB/s |", "4.8 times", "99% from the SSD", "assettocorsa", "3 parts of 512 MB", "ST1000DM010-2EP102, 931.5 GB, 45% full", "AirDisk 256GB SSD, 238.0 GB of cache", "AMD Ryzen 5 2600 Six-Core Processor, 16 GB of memory", "Windows 11 26H2", env!("CARGO_PKG_VERSION")] {
             assert!(t.contains(part), "{part} is missing in:\n{t}");
         }
     }
@@ -327,7 +327,7 @@ mod tests {
         r.rounds.truncate(1);
         r.machine.cache = 0;
         let t = r.markdown();
-        assert!(t.contains("| hard drive alone |") && !t.contains("after that") && !t.contains("SSD") && !t.contains("times"), "{t}");
+        assert!(t.contains("| hard drive alone |") && !t.contains("from the second time on") && !t.contains("SSD") && !t.contains("times"), "{t}");
     }
 
     fn tree(files: &[(&str, usize)]) -> PathBuf {
