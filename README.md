@@ -3,7 +3,9 @@
   <img src="docs/img/banner-light.svg" alt="TyreWarmer. Keep the library on a hard drive. Play it from an SSD.">
 </picture>
 
-**TyreWarmer makes a small SSD work as a cache for a big hard drive, on Windows 11.** What you
+# TyreWarmer: a free SSD cache for hard drives, on Windows 11
+
+**TyreWarmer makes a small SSD work as a cache for a big hard drive.** What you
 use ends up on the SSD by itself, a block at a time. Nothing to move, nothing to choose:
 letters, folders and games stay where they are.
 
@@ -196,6 +198,39 @@ names, no serial numbers, no paths. Nothing is sent until you press the button t
 
 There are also anonymous reports, once a week, with what works and what fails. They are **off** until
 you turn them on, and you see [exactly what is sent](docs/guide.md#anonymous-reports) before.
+
+## Questions
+
+### Can I use a small SSD as a cache for a hard drive on Windows 11?
+Yes, this is what TyreWarmer does. You choose the hard drive, the SSD, and how much of it to use. It is
+free and open source, and it needs no special motherboard, processor or brand of SSD.
+
+### Will my games load faster from the hard drive?
+From the second time on, yes. On our PC a track of F1 24 went from 41.6 to 16.5 seconds, and BeamNG.drive
+from 86.7 to 52.8. The first time is as slow as before, or a little slower.
+
+### Do I have to move or reinstall my games?
+No. Letters, folders and launchers stay as they are. It works below the files, so Steam and the others do
+not know that it is there.
+
+### How large does the SSD have to be?
+For a hard drive of 1 TB or more, 256 GB is best and 64 GB is the least that makes sense.
+[Here is why](docs/sizes.md). A part of the SSD that you already have is enough to begin.
+
+### Is it like moving a game to the SSD?
+It is less work, and takes less room. Only the parts that are really read are copied, for all your games
+together, and what you stop using leaves room by itself. A game that is all on a good SSD is still quicker.
+
+### What happens if the SSD dies, or if I remove TyreWarmer?
+The hard drive goes on alone, with all your files: the SSD only has copies. The exception is fast writes,
+that are off until you turn them on: with them, the last things you wrote can be lost if the SSD dies.
+
+### Does it use the memory of the PC as a cache?
+No, only the SSD, so what is there is still there after a restart. Windows goes on using the free memory in
+its own way.
+
+### Does it work on Windows 10, or with the drive Windows starts from?
+No. It is made for Windows 11, and for a hard drive that is not the one Windows starts from.
 
 ## How it is tested
 
