@@ -67,7 +67,10 @@ const GROUP: usize = 32 << 20;
 const RUN: usize = 4 << 20;
 /// A program reading from the hard drive goes first, but only for so long.
 const QUIET: Duration = Duration::from_millis(30);
-const OLD: Duration = Duration::from_secs(30);
+const OLD: Duration = Duration::from_secs(300);
+/// While more is being written, only what is still in memory is transferred: a cheap SSD that has to
+/// read at the same time writes slower than a hard drive. The rest begins after this long.
+const CALM: Duration = Duration::from_secs(1);
 /// What was just written stays on the SSD for a moment: more may come for the same place, or near.
 const SETTLE: Duration = Duration::from_secs(1);
 /// How often the room of what was transferred is given back, if nobody is waiting for it.
@@ -103,6 +106,9 @@ struct Batch {
 }
 
 impl Batch {
+    fn in_memory(&self) -> bool {
+        self.memory.lock().unwrap().is_some()
+    }
     fn size(&self) -> u64 {
         self.end.place - self.start.place
     }
@@ -220,6 +226,7 @@ struct State {
     stuck: Option<io::ErrorKind>,
     reading: usize,
     last_read: Instant,
+    last_write: Instant,
     closing: bool,
 }
 
@@ -529,6 +536,7 @@ impl Behind {
             stuck: None,
             reading: 0,
             last_read: Instant::now(),
+            last_write: Instant::now(),
             closing: false,
         };
         Arc::new(Self { hdd, note, state: Mutex::new(state), changed: Condvar::new(), used: AtomicBool::new(false), interrupt: AtomicBool::new(false), mover: Mutex::new(None) })
@@ -852,6 +860,7 @@ impl Behind {
         st.bytes += size as u64;
         st.head = end;
         st.waiting.push_back(batch);
+        st.last_write = Instant::now();
         ended.iter().for_each(|r| _ = r.done.set(true));
         self.changed.notify_all();
         st
@@ -899,11 +908,17 @@ impl Behind {
     fn may_move(&self, st: &State, area: &Area) -> bool {
         let Some(age) = st.waiting.front().map(|b| b.since.elapsed()) else { return false };
         let settled = age > SETTLE || st.bytes > TURN;
-        self.pressed(st, area) || age > OLD || settled && st.reading == 0 && st.last_read.elapsed() > QUIET
+        let cheap = self.may_read(st, area) || st.waiting.front().is_some_and(|b| b.in_memory());
+        self.pressed(st, area) || age > OLD || settled && cheap && st.reading == 0 && st.last_read.elapsed() > QUIET
+    }
+
+    /// Whether what waits can also be read from the SSD to transfer it.
+    fn may_read(&self, st: &State, area: &Area) -> bool {
+        self.pressed(st, area) || st.last_write.elapsed() > CALM || st.waiting.front().is_some_and(|b| b.since.elapsed() > OLD)
     }
 
     fn pressed(&self, st: &State, area: &Area) -> bool {
-        st.full || st.hurry || matches!(st.mode, Mode::Leaving | Mode::Shut) || st.bytes > area.ring / 2
+        st.full || st.hurry || matches!(st.mode, Mode::Leaving | Mode::Shut) || st.bytes > area.ring / 4 * 3
     }
 
     fn run_mover(&self) {
@@ -913,8 +928,8 @@ impl Behind {
         while !st.closing && st.mode != Mode::Lost {
             if self.may_move(&st, &area) {
                 let most = if self.pressed(&st, &area) { LONG_TURN } else { TURN };
-                let mut size = 0;
-                let some: Vec<_> = st.waiting.iter().take_while(|b| { size += b.size(); size <= most.max(b.size()) }).cloned().collect();
+                let (mut size, all) = (0, self.may_read(&st, &area));
+                let some: Vec<_> = st.waiting.iter().take_while(|b| { size += b.size(); size <= most.max(b.size()) && (all || b.in_memory()) }).cloned().collect();
                 drop(st);
                 let moved = self.transfer(&area, some);
                 st = self.lock();

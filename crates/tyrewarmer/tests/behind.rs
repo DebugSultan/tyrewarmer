@@ -552,6 +552,25 @@ fn a_full_log_slows_down_but_loses_nothing() {
 }
 
 #[test]
+fn the_ssd_does_not_have_to_read_while_more_is_written() {
+    let mut rng = Rng(8);
+    let pc = Pc::boot(Left { hdd: drive(&mut rng), ssd: vec![0; SSD], fast: true, failed: false }, i64::MAX).ok().unwrap();
+    pc.hdd.write_pause.store(20, SeqCst);
+    // More than what is kept in memory, and little enough for the log.
+    let writes: Vec<_> = (0..40).map(|n| ((PART + 6 * MB + n * (MB >> 2)) as u64, vec![n as u8 + 1; MB >> 2])).collect();
+    let before = pc.ssd.reads.load(SeqCst);
+    for (at, data) in &writes {
+        pc.behind.write(*at, data).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(pc.ssd.reads.load(SeqCst), before, "it was read to transfer something");
+    assert!(pc.behind.waiting().unwrap().bytes > 0);
+    until("everything is transferred, now that nobody writes", || pc.behind.waiting().unwrap().bytes == 0);
+    assert!(pc.ssd.reads.load(SeqCst) > before && has(&*pc.hdd, &writes) == writes.len());
+    pc.close(true, Duration::ZERO);
+}
+
+#[test]
 fn it_can_be_turned_off_while_the_system_writes() {
     let mut rng = Rng(8);
     let pc = Pc::boot(Left { hdd: drive(&mut rng), ssd: vec![0; SSD], fast: true, failed: false }, i64::MAX).ok().unwrap();
