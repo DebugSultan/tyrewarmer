@@ -279,7 +279,8 @@ window.chrome.webview.addEventListener("message", ({ data: m }) => {
   } else if (m.type === "progress") {
     if (!busy) return;
     busy.asked = true;
-    busy.said = m.text;
+    // How much is left. How it ended has a page of its own.
+    if (/ to go$| goes to the hard drive now/.test(m.text)) busy.said = m.text;
     draw();
   } else if (m.type === "done") {
     const was = busy;
