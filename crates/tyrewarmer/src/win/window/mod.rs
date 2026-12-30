@@ -5,10 +5,11 @@ mod elevate;
 mod state;
 mod web;
 
-use super::{error, install, measure, pipe, wide};
+use super::{error, install, measure, pipe, reports, wide};
 use crate::{
     bench,
     config::{Answer, Request},
+    reports::Report,
 };
 use elevate::End;
 use serde::Deserialize;
@@ -61,6 +62,16 @@ const QUIT: u32 = WM_APP + 3;
 /// The icon was chosen with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
+/// What to open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Show {
+    /// Only near the clock.
+    Icon,
+    Window,
+    /// The window, that asks at once whether to remove everything.
+    Removal,
+}
+
 /// What the page asks.
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "lowercase")]
@@ -82,12 +93,19 @@ enum Said {
     Bench { letter: String, game: Option<usize> },
     Stop,
     Share,
+    /// The last measurement, without a name.
+    Send,
+    Reports { on: bool },
+    /// What a report has inside.
+    Preview,
 }
 
 /// The measurement has to end.
 static STOP: AtomicBool = AtomicBool::new(false);
 /// Where the last one can be shown to the others.
 static LINK: Mutex<String> = Mutex::new(String::new());
+/// The last one, for the anonymous reports.
+static SPEED: Mutex<Option<Report>> = Mutex::new(None);
 
 struct App {
     tray: HWND,
@@ -102,6 +120,8 @@ struct App {
     jobs: Cell<u32>,
     /// Whether the icon is there, and shows a problem.
     icon: Cell<Option<bool>>,
+    /// To ask whether to remove everything, as soon as the page is there.
+    removal: Cell<bool>,
     restarted: u32,
     italian: bool,
     /// Of the file, when it was started.
@@ -135,11 +155,15 @@ pub fn in_terminal() -> bool {
 }
 
 /// Opens the window, or only the icon.
-pub fn run(show: bool) -> io::Result<()> {
+pub fn run(show: Show) -> io::Result<()> {
     if in_terminal() {
         // The terminal must not wait for it.
         const DETACHED_PROCESS: u32 = 8;
-        Command::new(std::env::current_exe()?).arg(if show { "window" } else { "tray" }).creation_flags(DETACHED_PROCESS).spawn()?;
+        Command::new(std::env::current_exe()?).args(match show {
+            Show::Icon => &["tray"][..],
+            Show::Window => &["window"],
+            Show::Removal => &["window", "remove"],
+        }).creation_flags(DETACHED_PROCESS).spawn()?;
         return Ok(());
     }
     // SAFETY: plain calls. The mutex is held until the process ends.
@@ -153,19 +177,20 @@ pub fn run(show: bool) -> io::Result<()> {
                     let mut id = 0;
                     GetWindowThreadProcessId(h, Some(&mut id));
                     let _ = AllowSetForegroundWindow(id);
-                    let _ = PostMessageW(Some(h), m, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(h), m, WPARAM(usize::from(show == Show::Removal)), LPARAM(0));
                 }
             };
-            if show && !state::is_update() {
+            let icon = show == Show::Icon;
+            if !icon && !state::is_update() {
                 tell(SHOW);
                 return Ok(());
             }
-            if show {
+            if !icon {
                 tell(QUIT);
             }
             // The other one is about to end, or it is enough.
             if !mine(10_000) {
-                if show {
+                if !icon {
                     tell(SHOW);
                 }
                 return Ok(());
@@ -176,7 +201,7 @@ pub fn run(show: bool) -> io::Result<()> {
     start(show)
 }
 
-fn start(show: bool) -> io::Result<()> {
+fn start(show: Show) -> io::Result<()> {
     // SAFETY: the classes live as long as the process, and all the names end with a zero.
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -200,9 +225,15 @@ fn start(show: bool) -> io::Result<()> {
                 let _ = PostMessageW(Some(HWND(target as _)), EVENT, WPARAM(0), LPARAM(0));
             });
         });
-        let app = App { tray, window: Cell::default(), page: RefCell::default(), state: RefCell::default(), events, wake, post, jobs: Cell::new(0), icon: Cell::new(None), restarted: RegisterWindowMessageW(w!("TaskbarCreated")), italian, made: made() };
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(600));
+            // Without a connection it is tried again later.
+            let _ = reports::weekly(&folder());
+        });
+        let app = App { tray, window: Cell::default(), page: RefCell::default(), state: RefCell::default(), events, wake, post, jobs: Cell::new(0), icon: Cell::new(None), removal: Cell::new(false), restarted: RegisterWindowMessageW(w!("TaskbarCreated")), italian, made: made() };
         APP.with(|a| a.set(app).ok().expect("it starts once"));
-        if show {
+        if show != Show::Icon {
+            with(|a| a.removal.set(show == Show::Removal));
             open()?;
         }
         let mut m = MSG::default();
@@ -384,7 +415,13 @@ fn said(json: String) {
     let Ok(s) = serde_json::from_str::<Said>(&json) else { return };
     let force = |f: bool| if f { " --force" } else { "" };
     match s {
-        Said::Ready => with(|a| drop(a.wake.send(Wake::Open(true)))),
+        Said::Ready => with(|a| {
+            let _ = a.wake.send(Wake::Open(true));
+            // It asks when it knows how things are.
+            if a.removal.take() {
+                say(&a.post, a.tray.0 as isize, &serde_json::json!({ "type": "remove" }));
+            }
+        }),
         Said::Look => with(|a| drop(a.wake.send(Wake::Look))),
         Said::Close => {
             let h = with(|a| a.window.get());
@@ -399,17 +436,41 @@ fn said(json: String) {
         Said::Detach { letter, force: f } => elevated(format!("detach {letter}{}", force(f))),
         Said::Uninstall { force: f } => elevated(format!("uninstall{}", force(f))),
         Said::Update => elevated("install".into()),
-        Said::Games { letter } => with(|a| {
-            let (post, tray) = (a.post.clone(), a.tray.0 as isize);
-            std::thread::spawn(move || {
-                let names: Vec<String> = measure::list(&letter).into_iter().map(|g| g.name).collect();
-                say(&post, tray, &serde_json::json!({ "type": "games", "letter": letter, "names": names }));
-            });
+        Said::Games { letter } => aside(move || {
+            let names: Vec<String> = measure::list(&letter).into_iter().map(|g| g.name).collect();
+            serde_json::json!({ "type": "games", "letter": letter, "names": names })
         }),
         Said::Bench { letter, game } => measure(letter, game),
         Said::Stop => STOP.store(true, Relaxed),
         Said::Share => browse(&LINK.lock().unwrap()),
+        Said::Send => aside(|| {
+            let sent = SPEED.lock().unwrap().as_ref().ok_or_else(|| error("nothing was measured")).and_then(reports::send);
+            serde_json::json!({ "type": "sent", "ok": sent.is_ok() })
+        }),
+        Said::Reports { on } => {
+            let _ = reports::turn(&folder(), on);
+            with(|a| drop(a.wake.send(Wake::Look)));
+            aside(|| {
+                let _ = reports::weekly(&folder());
+                serde_json::Value::Null
+            });
+        }
+        Said::Preview => aside(|| {
+            let text = reports::preview(&folder()).map_or_else(|e| e.to_string(), |r| r.json());
+            serde_json::json!({ "type": "preview", "text": text })
+        }),
     }
+}
+
+/// Does something short in another thread, that gives something to say to the page.
+fn aside(work: impl FnOnce() -> serde_json::Value + Send + 'static) {
+    with(|a| {
+        let (post, tray) = (a.post.clone(), a.tray.0 as isize);
+        std::thread::spawn(move || match work() {
+            serde_json::Value::Null => {}
+            answer => say(&post, tray, &answer),
+        });
+    });
 }
 
 /// Says something to the page from another thread.
@@ -429,6 +490,7 @@ fn measure(letter: String, game: Option<usize>) {
         match measure::run(&letter, which.as_deref(), &|n| tell(serde_json::json!({ "type": "measured", "n": n })), &|| STOP.load(Relaxed)) {
             Ok(r) => {
                 *LINK.lock().unwrap() = bench::link(&r.title(), &r.markdown());
+                *SPEED.lock().unwrap() = Report::speed(reports::windows(), &r);
                 tell(r.json());
             }
             Err(_) if STOP.load(Relaxed) => {}
@@ -689,7 +751,13 @@ unsafe extern "system" fn tray_procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) 
             WM_CONTEXTMENU => menu(low(w.0), low(w.0 >> 16)),
             _ => {}
         },
-        SHOW => drop(open()),
+        SHOW => {
+            match page() {
+                Some(p) if w.0 == 1 => p.say(r#"{"type":"remove"}"#),
+                _ => with(|a| a.removal.set(w.0 == 1)),
+            }
+            let _ = open();
+        }
         QUIT => {
             if with(|a| a.jobs.get()) == 0 {
                 let window = with(|a| a.window.get());

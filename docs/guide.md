@@ -12,15 +12,15 @@ on few computers.
   could turn it on by itself later.
 
 ## Turning it on
-Download `tyrewarmer.exe` from the [releases](https://github.com/DebugSultan/tyrewarmer/releases).
+Download `TyreWarmer-Setup.exe` from the [releases](https://github.com/DebugSultan/tyrewarmer/releases).
 It is not signed yet, so Windows says that it does not know who made it: **More info**, then
 **Run anyway**. To check that you have the file that was published, compare its hash with the one
 next to the download:
 
-    Get-FileHash tyrewarmer.exe
+    Get-FileHash TyreWarmer-Setup.exe
 
 Open it with a double click. It proposes a hard drive, an SSD and a size: change
-them if you like, and press **Turn on**. Windows asks for your permission, the drive disappears
+them if you like, and press **Install**. Windows asks for your permission, the drive disappears
 for a few seconds, and it comes back with the same letter and the same files.
 
 The bar shows how much of the SSD the cache takes, in hundredths and in GB, and where the
@@ -39,6 +39,12 @@ is how it works: **do not put the original online** while the cache is on.
 ## Seeing whether it works
 Load a game, close it, restart the PC and load it again. The first time is as always, the second
 is the quick one. The tyre in the window shows how much of what you read came from the SSD.
+
+**Measure the difference** puts a number on it. It reads three parts of a game from the hard drive
+alone, then with the cache, and tells how many times quicker it is: a few minutes, better if nothing
+else uses that drive. Meanwhile the cache is put aside, not emptied. A game also has work to do for
+the processor and the graphics card, so a level does not become as much quicker as its files.
+[Your numbers are useful to everyone](../CONTRIBUTING.md#your-numbers).
 
 ## Installing faster
 Turn on **Fast writes** before you install or update a game. It is written to the SSD, and then
@@ -61,7 +67,8 @@ room for the rest.
 
 ## Going back
 In the settings: **Stop making it quicker** gives the drive back to Windows as it was, and
-**Remove TyreWarmer** does the same for all of them and removes the program. No file is lost.
+**Remove TyreWarmer** does the same for all of them and removes the program. It is the same as
+removing it from Settings > Apps of Windows. No file is lost.
 
 ## If something goes wrong
 Your data is on the hard drive, on a plain NTFS disk (except, with fast writes on, what is still
@@ -96,6 +103,7 @@ Here `E:` is the hard drive and `C:` the SSD.
     .\tyrewarmer.exe attach E: C: 64G   or with yours
     .\tyrewarmer.exe status             how it is going
     .\tyrewarmer.exe fast E: on         fast writes, and "off" to stop them
+    .\tyrewarmer.exe bench E:           measure how much quicker it became
     .\tyrewarmer.exe empty E:           empty the cache
     .\tyrewarmer.exe resize E: 128G     change its size
     .\tyrewarmer.exe check              compare every copy with the hard drive (minutes)

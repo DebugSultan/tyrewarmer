@@ -5,7 +5,7 @@ use crate::{
     sizing::{self, advice, Room},
     win::{
         drive::{self, letters, Drive, Volume},
-        install, pipe,
+        install, pipe, reports,
         service::{system_drives, unfit},
     },
 };
@@ -91,6 +91,8 @@ pub struct State {
     pub running: bool,
     /// This program is not the installed one.
     update: bool,
+    /// Whether the anonymous reports are on, if there is where to send them.
+    reports: Option<bool>,
     /// Another drive could be made quicker.
     more: bool,
     pub disks: Vec<Disk>,
@@ -190,6 +192,7 @@ impl Watcher {
             installed,
             running,
             update: self.update,
+            reports: reports::on(&super::folder()),
             more: !self.drives.hdds.is_empty() && !self.drives.ssds.is_empty(),
             disks: disks.collect(),
             drives: look.then(|| self.drives.clone()),

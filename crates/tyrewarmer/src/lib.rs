@@ -12,6 +12,7 @@ pub mod disk;
 pub mod index;
 pub mod iscsi;
 pub mod ntfs;
+pub mod reports;
 pub mod scsi;
 pub mod sizing;
 pub mod witness;

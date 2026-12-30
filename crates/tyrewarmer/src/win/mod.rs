@@ -6,6 +6,7 @@ pub mod install;
 pub mod measure;
 pub mod pipe;
 pub mod port;
+pub mod reports;
 pub mod secure;
 pub mod service;
 pub mod shell;

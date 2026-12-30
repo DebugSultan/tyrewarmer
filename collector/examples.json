@@ -1,0 +1,41 @@
+[
+  {
+    "kind": "use",
+    "app": "VERSION",
+    "windows": 26300,
+    "drives": [
+      {
+        "hdd": "ST1000DM010-2EP102",
+        "hdd_gb": 932,
+        "ssd": "AirDisk 256GB SSD",
+        "cache_gb": 238,
+        "used_gb": 7,
+        "fast": false,
+        "read_gb": 63,
+        "from_ssd": 93,
+        "damaged": 0,
+        "ssd_failed": false,
+        "stuck": false
+      }
+    ],
+    "errors": ["cache.rs:123"]
+  },
+  {
+    "kind": "speed",
+    "app": "VERSION",
+    "windows": 26300,
+    "hdd": "ST1000DM010-2EP102",
+    "hdd_gb": 932,
+    "ssd": "AirDisk 256GB SSD",
+    "cache_gb": 238,
+    "used_gb": 7,
+    "fast": false,
+    "game": "City Car Driving",
+    "cpu": "AMD Ryzen 5 2600 Six-Core Processor",
+    "memory_gb": 16,
+    "alone": 26.8,
+    "first": null,
+    "after": 2.7,
+    "from_ssd": 100
+  }
+]

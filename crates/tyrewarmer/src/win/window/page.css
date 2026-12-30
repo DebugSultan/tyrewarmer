@@ -111,6 +111,7 @@ input[type=range]::-webkit-slider-thumb { appearance: none; width: 20px; height:
 .ask .sheet { height: auto; max-height: 100%; width: 100%; background: var(--page); border-radius: 12px 12px 0 0; gap: 10px; }
 .ask .sheet .two { margin-top: 10px; }
 @keyframes rise { from { transform: translateY(12px); opacity: 0; } }
+pre { font: 12px/17px "Cascadia Mono", Consolas, monospace; background: var(--raised); border-radius: 6px; padding: 12px 14px; margin-top: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .bars { margin-top: 22px; display: grid; gap: 16px; }
 .bar { display: grid; grid-template-columns: 1fr auto; align-items: baseline; row-gap: 6px; }
 .bar b { font: 600 22px/28px var(--display); }

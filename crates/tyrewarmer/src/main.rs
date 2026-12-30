@@ -28,7 +28,8 @@ mod cli {
         sizing::{advice, human, parse},
         win::{
             drive::{letters, Drive},
-            error, install, measure, pipe, service, window,
+            error, install, measure, pipe, service,
+            window::{self, Show},
         },
     };
 
@@ -62,9 +63,11 @@ Run it from a terminal opened as administrator.";
         let plain: Vec<&str> = args.iter().copied().filter(|a| *a != "--force").collect();
         match plain[..] {
             // Not from a terminal: someone opened the program.
-            [] if !window::in_terminal() => window::run(true),
-            ["window"] => window::run(true),
-            ["tray"] => window::run(false),
+            [] if !window::in_terminal() => window::run(Show::Window),
+            ["window"] => window::run(Show::Window),
+            // From the list of installed programs.
+            ["window", "remove"] => window::run(Show::Removal),
+            ["tray"] => window::run(Show::Icon),
             ["service"] => install::dispatch(),
             ["install"] => install::install(),
             ["drives"] => {

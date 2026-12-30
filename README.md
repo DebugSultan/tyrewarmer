@@ -142,14 +142,14 @@ starts from, or on Linux servers, that have `bcache` and `lvmcache` already.
 ## Try it
 
 You need Windows 11, a hard drive that is not the one Windows starts from, and some room on an
-SSD formatted as NTFS. Download `tyrewarmer.exe` from the
+SSD formatted as NTFS. Download `TyreWarmer-Setup.exe` from the
 [releases](https://github.com/DebugSultan/tyrewarmer/releases) and open it: it finds the drives,
-suggests a size, and asks for one click. From then on it starts with Windows, and stays in an icon
-near the clock.
+suggests a size, and installs with one permission. From then on it starts with Windows, and stays in
+an icon near the clock. It goes away from Settings > Apps, as any other program.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/window-dark.png">
-  <img src="docs/img/window-light.png" width="720" alt="The window of TyreWarmer. On the left, the first time: a hard drive, an SSD, how much of it to use, and a button. On the right, a drive that is on: a tyre whose band shows that 69% of what was read came from the SSD, the room taken by the cache, and the switch for fast writes.">
+  <img src="docs/img/window-light.png" width="720" alt="The window of TyreWarmer. On the left, the first time: a hard drive, an SSD, how much of it to use, and a button. On the right, a drive that is on: a tyre whose band shows that 69% of what was read came from the SSD, the room taken by the cache, the switch for fast writes, and a link to measure the difference.">
 </picture>
 
 **First, a copy of the data you do not want to lose**: it is tested hard, but on few computers.
@@ -162,6 +162,7 @@ SSD:
     tyrewarmer attach E: C:      start caching, now and at every boot
     tyrewarmer status            how much comes from the SSD
     tyrewarmer fast E: on        write to the SSD first: for installing games
+    tyrewarmer bench E:          measure how much quicker it became
     tyrewarmer empty E:          forget all the copies
     tyrewarmer check             compare every copy with the hard drive
     tyrewarmer detach E:         stop, and leave the hard drive as it was
@@ -175,6 +176,22 @@ SSD:
 These sizes come from [a simulation](docs/sizes.md) of 240 evenings of play. An SSD of its own is
 best. On the one Windows starts from, TyreWarmer suggests a quarter at most, and you can choose
 otherwise.
+
+## Your numbers
+
+All the numbers above come from one PC. Yours are the most useful thing you can give to the project,
+good or bad. **Measure the difference**, in the window, reads the same parts of one of your games from
+the hard drive alone and then from the SSD, in a few minutes:
+
+| reading 1 GB of City Car Driving | time | speed |
+|---|---|---|
+| hard drive alone | 26.8 s | 38 MB/s |
+| **with the cache** | **2.7 s** | 379 MB/s |
+
+**Share on GitHub** opens a form that is filled in already: the models of drives and processor, no
+names, no serial numbers, no paths. Nothing is sent until you press the button there. The rest is in
+[how to help](CONTRIBUTING.md), and all the numbers so far are
+[here](https://github.com/DebugSultan/tyrewarmer/issues?q=label%3Ameasurements).
 
 ## How it is tested
 
@@ -209,5 +226,7 @@ a wrong one is noticed without trusting any other copy.
 - [How to use it, and what to do if something goes wrong](docs/guide.md)
 - [How large the SSD should be](docs/sizes.md)
 - [Measurements](docs/measurements.md)
+- [How to help: numbers, problems, code](CONTRIBUTING.md)
+- [Security](SECURITY.md)
 
 MIT licence.

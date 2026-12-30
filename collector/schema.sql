@@ -1,0 +1,2 @@
+CREATE TABLE IF NOT EXISTS reports (day TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS reports_day ON reports (day);

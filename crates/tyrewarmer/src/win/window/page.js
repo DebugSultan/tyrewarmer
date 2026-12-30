@@ -9,6 +9,8 @@ let busy = null;       // what is being done: { do, letter, force, ... }
 let failure = null;
 let pick = {};         // choices of the setup
 let report = null;      // the last measurement
+let welcomed = false;   // the first page was read
+let removal = false;    // Windows asked to remove everything
 let shown = "";        // to draw again only what changed
 
 const send = (m) => window.chrome.webview.postMessage(m);
@@ -93,10 +95,14 @@ function failed(again = true) {
   return notice(why, `${again ? `<button class="link" data-do="retry">${t("retry")}</button>` : ""}${inUse ? `<button class="link danger" data-do="force" title="${esc(t("force_text"))}">${t("force")}</button>` : ""}`) + (inUse ? `<p class="hint">${t("force_text")}</p>` : "");
 }
 
+/** The first page of who has just downloaded it. */
+function welcome() {
+  return `${tyre(true)}<h1>${t("welcome")}</h1><p style="margin-top:6px">${t("setup_text")}</p><ul style="margin-top:14px">${[1, 2, 3].map((n) => `<li><h2>${t(`welcome_${n}`)}</h2><p>${t(`welcome_${n}t`)}</p></li>`).join("")}</ul><div class="end"><button class="go" style="width:100%" data-do="begin">${t("begin")}</button></div>`;
+}
 function setup() {
   const { hdds, ssds } = S.drives || { hdds: [], ssds: [] };
   if (!S.drives) return "";
-  const back = S.disks.length ? `<button class="icon" data-do="home" aria-label="${t("back")}" style="margin:0 0 0 -10px">${BACK}</button>` : "";
+  const back = S.disks.length || !S.installed ? `<button class="icon" data-do="home" aria-label="${t("back")}" style="margin:0 0 0 -10px">${BACK}</button>` : "";
   if (!hdds.length || !ssds.length) {
     const k = hdds.length ? "no_ssd" : "no_hdd";
     return `${back}${tyre(true)}<h1>${t(k)}</h1><p style="margin-top:6px">${t(`${k}_text`)}</p><div class="end"><button class="plain" data-do="look">${t("again")}</button></div>`;
@@ -105,11 +111,11 @@ function setup() {
   const s = ssds.find((d) => d.letter === pick.ssd) || ssds[0];
   if (pick.hdd !== h.number || pick.ssd !== s.letter || !pick.z) pick = { hdd: h.number, ssd: s.letter, z: sizes(s.rooms[h.number], s, h) };
   const option = (v, on, label) => `<option value="${esc(v)}" ${on ? "selected" : ""}>${esc(label)}</option>`;
-  return `${back}${tyre(true)}<h1>${t("setup")}</h1><p style="margin-top:6px">${t("setup_text")}</p>
+  return `${back}${tyre(true)}<h1>${t(S.installed ? "setup" : "choose")}</h1>${S.installed ? `<p style="margin-top:6px">${t("setup_text")}</p>` : ""}
     <label class="field"><span>${t("hdd")}</span><select data-pick="hdd">${hdds.map((d) => option(d.number, d === h, `${d.letters} ${d.label ? d.label + ", " : ""}${d.model}, ${human(d.size)}`)).join("")}</select></label>
     <label class="field"><span>${t("ssd")}</span><select data-pick="ssd">${ssds.map((d) => option(d.letter, d === s, `${d.letter} ${d.label ? d.label + ", " : ""}${d.model}, ${human(d.size)}`)).join("")}</select></label>
     <p class="hint">${t(s.system ? "system" : "dedicated")}</p>${slider(pick.z)}${failed(false)}
-    <div class="end"><button class="go" style="width:100%" data-do="attach">${t("start")}</button><p class="hint" style="text-align:center">${t("permission")}</p></div>`;
+    <div class="end"><button class="go" style="width:100%" data-do="attach">${t(S.installed ? "start" : "install")}</button><p class="hint" style="text-align:center">${t("permission")}</p></div>`;
 }
 
 function drive() {
@@ -164,7 +170,8 @@ function measured() {
   return `<button class="icon" data-do="home" aria-label="${t("back")}" style="margin:0 0 0 -10px">${BACK}</button>
     <h1>${r.gain >= 1.15 ? t("times", n(r.gain)) : t("no_times")}</h1><p style="margin-top:6px">${t("measured_text", esc(r.game))}</p>
     <div class="bars">${r.rounds.map(bar).join("")}</div>${last.ssd < 90 ? `<p class="hint">${t("few", last.ssd)}</p>` : ""}
-    <div class="end"><p style="margin-bottom:12px">${t("share_text")}</p><div class="two"><button class="plain" data-do="copy">${t("copy")}</button><button class="go" data-do="share">${t("share")}</button></div></div>`;
+    <div class="end">${S.reports === null ? `<p style="margin-bottom:12px">${t("share_text")}</p><div class="two"><button class="plain" data-do="copy">${t("copy")}</button><button class="go" data-do="share">${t("share")}</button></div>`
+      : `<p style="margin-bottom:12px">${t("send_text")}</p><button class="go" style="width:100%" data-do="send" ${r.sent ? "disabled" : ""}>${t(r.sent ? `send_${r.sent}` : "send")}</button><div class="row" style="justify-content:space-between;margin-top:8px"><button class="link" data-do="share">${t("share")}</button><button class="link" data-do="copy">${t("copy")}</button></div>`}</div>`;
 }
 function stopped() {
   return `${tyre(true)}<h1>${t("stopped")}</h1><p style="margin-top:6px">${t("stopped_text")}</p>${failed()}<div class="end"><button class="go" data-do="restart">${t("restart")}</button></div>`;
@@ -174,7 +181,7 @@ function draw() {
   if (!S) return;
   at = Math.min(at, Math.max(0, S.disks.length - 1));
   const page = mode === "busy" ? (busy.do === "bench" ? measuring : working) : mode === "measured" && report ? measured : mode === "removed" ? () => `${tyre(true)}<h1>${t("removed")}</h1><p style="margin-top:6px">${t("removed_text")}</p><div class="end"><button class="plain" data-do="close">${t("close")}</button></div>`
-    : mode === "ready" && S.disks.length ? ready : S.installed && !S.running ? stopped : mode === "setup" || !S.disks.length ? setup : drive;
+    : mode === "ready" && S.disks.length ? ready : S.installed && !S.running ? stopped : !S.installed && !welcomed ? welcome : mode === "setup" || !S.disks.length ? setup : drive;
   const html = page();
   if (page === setup && !html) return send({ do: "look" });
   if (html !== shown) {
@@ -235,6 +242,7 @@ function settings() {
   resizing = d.ssd ? sizes(d.ssd.room, d.ssd, d, d.cache_size) : null;
   open(`<div class="row" style="margin-left:-10px;gap:4px;margin-bottom:8px"><button class="icon" data-do="shut" aria-label="${t("back")}" style="margin:0">${BACK}</button><h1>${t("settings")}</h1></div>
     ${resizing ? `<section><h2>${t("resize")}</h2><p>${t("resize_text")}</p>${slider(resizing).replace(`<span id="how">${t("size")}</span>`, "")}<button class="plain" data-do="resize" disabled>${t("apply")}</button></section>` : ""}
+    ${S.reports !== null ? `<section><div class="row"><h2 id="reports">${t("reports")}</h2><input type="checkbox" role="switch" class="switch" aria-labelledby="reports" data-do="reports" ${S.reports ? "checked" : ""}></div><p>${t("reports_text")}</p><button class="link" data-do="preview">${t("preview")}</button></section>` : ""}
     ${S.more ? `<section><button class="link" data-do="other">${t("other")}</button></section>` : ""}
     <section><button class="link" data-do="ask-detach">${t("detach", l)}</button><p>${t("detach_text")}</p></section>
     <section><button class="link danger" data-do="ask-uninstall">${t("uninstall")}</button><p>${t("uninstall_text")}</p></section>
@@ -271,12 +279,16 @@ const actions = {
   bench: () => { const v = $("[data-game]", sheet).value; run({ do: "bench", letter: letter(), game: v === "" ? null : +v }); },
   stop: () => { busy.stopping = true; send({ do: "stop" }); draw(); },
   share: () => send({ do: "share" }),
+  send: () => { report.sent = "going"; send({ do: "send" }); draw(); },
+  reports: (e) => { S.reports = e.checked; send({ do: "reports", on: e.checked }); },
+  preview: () => send({ do: "preview" }),
   retry: () => run({ ...failure.action, force: false, asked: false, said: "" }),
   force: () => run({ ...failure.action, force: true, asked: false, said: "" }),
   good: () => { const z = sheet.hidden ? pick.z : resizing; z.value = z.good; slide(z); },
   settings, shut,
   other: () => { shut(); mode = "setup"; pick = {}; failure = null; S.drives = null; draw(); },
-  home: () => { mode = "auto"; failure = null; draw(); },
+  home: () => { mode = "auto"; failure = null; welcomed = false; draw(); },
+  begin: () => { welcomed = true; draw(); },
   look: () => { S.drives = null; send({ do: "look" }); },
   close: () => send({ do: "close" }),
 };
@@ -305,6 +317,13 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !sheet.hidden) shut();
 });
 
+/** From the list of installed programs: the question comes when the page knows how things are. */
+function asked() {
+  if (!removal || !S?.installed || busy) return;
+  removal = false;
+  actions["ask-uninstall"]();
+}
+
 window.chrome.webview.addEventListener("message", ({ data: m }) => {
   if (m.type === "state") {
     // The list of drives comes only when it is asked for.
@@ -313,15 +332,25 @@ window.chrome.webview.addEventListener("message", ({ data: m }) => {
     T = TEXTS[S.lang];
     document.documentElement.lang = S.lang;
     draw();
+    asked();
   } else if (m.type === "progress") {
     if (!busy) return;
     busy.asked = true;
     // How much is left. How it ended has a page of its own.
     if (/ to go$| goes to the hard drive now/.test(m.text)) busy.said = m.text;
     draw();
+  } else if (m.type === "remove") {
+    removal = true;
+    asked();
   } else if (m.type === "measured") {
     if (busy) busy.n = m.n;
     draw();
+  } else if (m.type === "sent") {
+    report.sent = m.ok ? "done" : "";
+    draw();
+    if (!m.ok) $("[data-do=send]", view)?.replaceChildren(t("send_failed"));
+  } else if (m.type === "preview") {
+    if (!sheet.hidden) open(`<div class="row" style="margin-left:-10px;gap:4px;margin-bottom:8px"><button class="icon" data-do="settings" aria-label="${t("back")}" style="margin:0">${BACK}</button><h1>${t("preview")}</h1></div><p>${t("preview_text")}</p><pre>${esc(m.text)}</pre>`);
   } else if (m.type === "report") {
     report = m;
   } else if (m.type === "games") {

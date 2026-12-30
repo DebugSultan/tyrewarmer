@@ -77,7 +77,7 @@ pub enum Answer {
     Status(Vec<DiskStatus>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiskStatus {
     pub model: String,
     pub size: u64,

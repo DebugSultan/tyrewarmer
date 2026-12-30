@@ -6,7 +6,8 @@ fn main() {
     if std::env::var("CARGO_CFG_WINDOWS").is_err() {
         return;
     }
-    embed_resource::compile("assets/app.rc", embed_resource::NONE).manifest_required().unwrap();
+    let version = |part: &str| format!("{part}={}", std::env::var(format!("CARGO_PKG_VERSION_{part}")).unwrap());
+    embed_resource::compile("assets/app.rc", ["MAJOR", "MINOR", "PATCH"].map(version)).manifest_required().unwrap();
 
     // It comes with the crate that has the interfaces, so that the two always go together.
     let folder = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {

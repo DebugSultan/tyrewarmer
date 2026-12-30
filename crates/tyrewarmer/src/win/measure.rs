@@ -20,7 +20,17 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
-use windows::Win32::{Storage::FileSystem::FILE_FLAG_NO_BUFFERING, System::SystemInformation::*};
+use windows::{
+    Wdk::System::Threading::{ProcessIoPriority, PROCESSINFOCLASS},
+    Win32::{
+        Foundation::{HANDLE, NTSTATUS},
+        Storage::FileSystem::FILE_FLAG_NO_BUFFERING,
+        System::{
+            SystemInformation::*,
+            Threading::{GetCurrentProcess, SetPriorityClass, NORMAL_PRIORITY_CLASS},
+        },
+    },
+};
 
 /// A game smaller than this says little.
 const LEAST: u64 = 384 << 20;
@@ -76,6 +86,20 @@ impl Drop for Rest {
     }
 }
 
+windows::core::link!("ntdll.dll" "system" fn NtSetInformationProcess(process: HANDLE, what: PROCESSINFOCLASS, value: *const core::ffi::c_void, size: u32) -> NTSTATUS);
+
+/// Reads as a game does, even if who started this program gave it less right to the disk: the numbers
+/// would be of another drive.
+fn hurry() {
+    let normal = 2u32;
+    // SAFETY: plain calls on this process, with a value of four bytes as stated.
+    unsafe {
+        let me = GetCurrentProcess();
+        let _ = SetPriorityClass(me, NORMAL_PRIORITY_CLASS);
+        let _ = NtSetInformationProcess(me, ProcessIoPriority, (&raw const normal).cast(), 4);
+    }
+}
+
 /// Windows drops what it has in memory of a file when someone wants to read it without that.
 fn forget(part: &[&File]) {
     for (path, _) in part {
@@ -122,7 +146,8 @@ fn choose(root: &Path, which: Option<&str>, most: u64) -> io::Result<(Game, Vec<
     largest.ok_or_else(|| error(format!("there is no game of at least {} on {}", crate::sizing::human(LEAST), root.display())))
 }
 
-fn machine(letter: &str, disk: Option<&DiskStatus>) -> io::Result<Machine> {
+/// The computer that makes `letter` quicker, or not.
+pub fn machine(letter: &str, disk: Option<&DiskStatus>) -> io::Result<Machine> {
     let mut m = Machine::default();
     let drive = |letter: &str| Drive::get(*Volume::with_letter(letter)?.drives.first().ok_or_else(|| error("no drive"))?);
     let root = format!(r"{letter}\");
@@ -162,6 +187,7 @@ fn machine(letter: &str, disk: Option<&DiskStatus>) -> io::Result<Machine> {
 /// Reads parts of a game on `letter`, and tells how much is done, in hundredths.
 pub fn run(letter: &str, which: Option<&str>, say: &(dyn Fn(u64) + Sync), stop: &(dyn Fn() -> bool + Sync)) -> io::Result<Report> {
     let letter = format!("{}:", letter.trim_end_matches(['\\', ':']).to_uppercase());
+    hurry();
     let mut disk = ours(&letter)?;
     // It was just turned on.
     for _ in 0..60 {
@@ -184,6 +210,8 @@ pub fn run(letter: &str, which: Option<&str>, say: &(dyn Fn(u64) + Sync), stop: 
     let parts: Vec<Vec<&File>> = (0..PARTS).map(|p| part_of(&files, p, PARTS, part)).filter(|p| !p.is_empty()).collect();
     let kinds: &[Kind] = if disk.is_some() { &[Kind::Alone, Kind::First, Kind::After] } else { &[Kind::Alone] };
 
+    // Until the cache is measured too, nothing of this may be copied.
+    let mut rest = disk.is_some().then(|| Rest::start(&letter)).transpose()?;
     // The antivirus reads what it sees for the first time: not while the time is taken.
     for (path, _) in parts.iter().flatten() {
         if stop() {
@@ -200,9 +228,11 @@ pub fn run(letter: &str, which: Option<&str>, say: &(dyn Fn(u64) + Sync), stop: 
             say(now);
         }
     };
-    let mut rounds = Vec::new();
+    let (mut rounds, mut new) = (Vec::new(), false);
     for &kind in kinds {
-        let rest = if kind == Kind::Alone && disk.is_some() { Some(Rest::start(&letter)?) } else { None };
+        if kind != Kind::Alone {
+            rest = None;
+        }
         let before = disk.is_some().then(|| stats(&letter)).transpose()?;
         let mut times = Vec::new();
         for p in &parts {
@@ -218,23 +248,24 @@ pub fn run(letter: &str, which: Option<&str>, say: &(dyn Fn(u64) + Sync), stop: 
             }
             from_ssd = (ssd * 100).checked_div(all);
         }
-        drop(rest);
-        if kind == Kind::First {
+        if let (Kind::First, Some(b)) = (kind, before) {
             // What was read is still on its way to the SSD.
-            let mut last = stats(&letter)?.stored;
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_millis(500));
+            let mut last = b.stored;
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_secs(1));
                 let now = stats(&letter)?.stored;
                 if now == last {
                     break;
                 }
                 last = now;
             }
+            // Otherwise they were copied some other day.
+            new = (last - b.stored) >= times.iter().map(|t| t.0).sum::<u64>() / 10 * 9;
         }
         rounds.push(Round { kind, parts: times, from_ssd });
     }
-    // They were copied some other day.
-    rounds.retain(|r| r.kind != Kind::First || r.from_ssd.is_some_and(|s| s < 10));
+    drop(rest);
+    rounds.retain(|r| r.kind != Kind::First || new);
     if let Some(s) = ours(&letter)?.and_then(|d| d.stats) {
         machine.used = s.used;
     }

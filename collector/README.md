@@ -1,0 +1,34 @@
+# The collector of anonymous reports
+
+It is not in use yet: the program sends nothing, and does not offer to, unless it is built with the
+address of a collector.
+
+- **Off by default.** Who wants to help turns the reports on in the settings, after seeing exactly
+  what is sent, and can turn them off at any time. A measurement can also be sent once, with its own
+  button.
+- **What is in them** is in [`examples.json`](examples.json), and nothing else is accepted: see
+  [`check.js`](check.js). The program has a test on the same file.
+- **What is kept** is the report and the day it came. Not the address it came from, nor anything that
+  links two reports. Cloudflare sees that address, as anyone who carries the traffic does; here its logs
+  are off.
+- **Who sends** is the window, with the rights of the user. The service, that has them all, never goes
+  out of the computer.
+
+To try it:
+
+    node --test
+    npx wrangler d1 execute tyrewarmer-reports --local --file schema.sql
+    npx wrangler dev
+
+To put it online, with the `database_id` that the second command gives in `wrangler.jsonc`:
+
+    npx wrangler login
+    npx wrangler d1 create tyrewarmer-reports --jurisdiction eu
+    npx wrangler d1 execute tyrewarmer-reports --remote --file schema.sql
+    npx wrangler deploy
+
+Then the program is built with `TYREWARMER_COLLECTOR` set to the name of that server.
+
+To read them:
+
+    npx wrangler d1 execute tyrewarmer-reports --remote --command "SELECT * FROM reports"

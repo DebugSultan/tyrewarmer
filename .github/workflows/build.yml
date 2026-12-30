@@ -26,6 +26,13 @@ jobs:
       - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
       - run: cargo test --locked --release -p tyrewarmer ${{ matrix.part }}
 
+  collector:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: node --test collector/
+
   program:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -35,8 +42,8 @@ jobs:
       - run: rustup toolchain install "$RUST" --profile minimal --target "$TARGET" && rustup default "$RUST"
       - run: cargo build --locked --release -p tyrewarmer --target "$TARGET"
       - run: |
-          mkdir out && cp "target/$TARGET/release/tyrewarmer.exe" out/
-          cd out && sha256sum tyrewarmer.exe | tee tyrewarmer.exe.sha256
+          mkdir out && cp "target/$TARGET/release/tyrewarmer.exe" out/TyreWarmer-Setup.exe
+          cd out && sha256sum TyreWarmer-Setup.exe | tee TyreWarmer-Setup.exe.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tyrewarmer
@@ -45,7 +52,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, program]
+    needs: [test, collector, program]
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:

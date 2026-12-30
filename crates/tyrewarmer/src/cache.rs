@@ -238,7 +238,7 @@ struct Counters {
     damaged: AtomicU64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
     /// Bytes delivered from the SSD, and from the hard drive.
     pub ssd_read: u64,

@@ -83,6 +83,10 @@ on. For a download the limit is almost always the line: F1 24, 65.8 GB, was down
 
 ## Doing it again
 
+`tyrewarmer bench E:`, or **Measure the difference** in the window, does it on any PC. The hard drive
+alone is measured with the cache put aside: on this PC it gives 26.1 to 26.8 s for 1 GB of City Car
+Driving, against the 27.5 s measured without TyreWarmer.
+
 `twbench`, in `crates/bench`, reads the same parts of a game with and without TyreWarmer:
 
     twbench purge                              empty the memory of Windows

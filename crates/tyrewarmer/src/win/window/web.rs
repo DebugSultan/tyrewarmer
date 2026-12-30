@@ -77,6 +77,23 @@ type Create = unsafe extern "system" fn(PCWSTR, PCWSTR, *mut core::ffi::c_void, 
 
 /// The function of the loader of Microsoft, that comes inside of this program.
 fn loader(folder: &Path) -> io::Result<Create> {
+    // Loaded twice, it would have to be let go twice.
+    let library = match LOADED.load(Ordering::Relaxed) {
+        0 => {
+            let l = load(folder)?;
+            LOADED.store(l.0 as isize, Ordering::Relaxed);
+            l
+        }
+        l => HMODULE(l as _),
+    };
+    // SAFETY: the library stays loaded until the end, and the function has this signature.
+    unsafe {
+        let f = GetProcAddress(library, s!("CreateCoreWebView2EnvironmentWithOptions")).ok_or_else(io::Error::last_os_error)?;
+        Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(f))
+    }
+}
+
+fn load(folder: &Path) -> io::Result<HMODULE> {
     let path = folder.join("WebView2Loader.dll");
     // It may be there already, and in use.
     if fs::read(&path).ok().as_deref() != Some(LOADER) {
@@ -90,7 +107,7 @@ fn loader(folder: &Path) -> io::Result<Create> {
     if now != LOADER {
         return Err(io::Error::other("the loader of WebView2 was changed"));
     }
-    // SAFETY: the library stays loaded until the end, and the function has this signature.
+    // SAFETY: the buffer is as long as stated, and the name ends with a zero.
     unsafe {
         // The file that was checked, even if the name leads elsewhere by now.
         let mut real = [0; 1024];
@@ -98,10 +115,7 @@ fn loader(folder: &Path) -> io::Result<Create> {
         if n == 0 || n >= real.len() {
             return Err(io::Error::last_os_error());
         }
-        let library = LoadLibraryExW(PCWSTR16(real.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
-        LOADED.store(library.0 as isize, Ordering::Relaxed);
-        let f = GetProcAddress(library, s!("CreateCoreWebView2EnvironmentWithOptions")).ok_or_else(io::Error::last_os_error)?;
-        Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(f))
+        Ok(LoadLibraryExW(PCWSTR16(real.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?)
     }
 }
 
