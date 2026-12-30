@@ -38,7 +38,7 @@ of small pieces a game asks for. The drive we test does 151 random reads per sec
 SSD does 4,080.
 
 So keep the terabytes on the hard drive, and let 128 or 256 GB of SSD hold the part you really
-no mature open source equivalent for Windows, so here is one.
+use. We found no mature open source program that does this on Windows, so here is one.
 
 ## The numbers
 
