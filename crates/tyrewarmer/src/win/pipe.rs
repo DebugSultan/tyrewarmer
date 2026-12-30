@@ -119,8 +119,8 @@ pub fn serve(answer: impl Fn(Request) -> Answer) -> io::Result<()> {
 }
 
 /// Answers the window, which has no special rights: anyone at this computer can see how things are.
-/// Emptying the cache and the switch of fast writes are for the administrators, without the question
-/// of Windows every time: a program of theirs could at most make the drive slower, or put on the SSD
+/// Emptying the cache, its rest and the switch of fast writes are for the administrators, without
+/// the question of Windows every time: a program of theirs could at most make the drive slower, or put on the SSD
 /// what would be lost with it, and it can already delete the same files. The rest changes the disks of
 /// the computer: the window asks Windows, and uses the command line.
 pub fn serve_window(answer: impl Fn(Request) -> Answer) -> io::Result<()> {
@@ -137,9 +137,8 @@ pub fn serve_window(answer: impl Fn(Request) -> Answer) -> io::Result<()> {
         }
         let Ok(r) = serde_json::from_slice::<Request>(&m) else { return };
         let allowed = match r {
-            // A rest only makes the drive slower, for a minute at most.
-            Request::Status | Request::Rest { .. } => true,
-            Request::Fast { .. } | Request::Empty { .. } => secure::is_administrators(pipe),
+            Request::Status => true,
+            Request::Fast { .. } | Request::Empty { .. } | Request::Rest { .. } => secure::is_administrators(pipe),
             _ => false,
         };
         let _ = send(pipe, &if allowed { answer(r) } else { Answer::Failed(NOT_ALLOWED.into()) });
