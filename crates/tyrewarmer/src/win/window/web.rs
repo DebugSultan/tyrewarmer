@@ -3,17 +3,17 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     sync::atomic::{AtomicIsize, Ordering},
 };
 use webview2_com::{CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, Microsoft::Web::WebView2::Win32::*, WebMessageReceivedEventHandler};
 use windows::{
-    core::{s, HSTRING as Text},
+    core::{s, PCWSTR as PCWSTR16},
     Win32::{
-        Foundation::{FreeLibrary, HMODULE},
-        Storage::FileSystem::FILE_SHARE_READ,
-        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+        Foundation::{FreeLibrary, HANDLE, HMODULE},
+        Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_SHARE_READ, GETFINALPATHNAMEBYHANDLE_FLAGS},
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     },
 };
 use windows_for_web::{
@@ -82,7 +82,8 @@ fn loader(folder: &Path) -> io::Result<Create> {
     if fs::read(&path).ok().as_deref() != Some(LOADER) {
         File::create(&path)?.write_all(LOADER)?;
     }
-    // As long as this is open nobody can change it, not even between the check and the use.
+    // As long as this is open nobody can change it, nor rename the folders it is in. This program may
+    // have more rights than who can write there.
     let mut held = File::options().read(true).share_mode(FILE_SHARE_READ.0).open(&path)?;
     let mut now = Vec::new();
     held.read_to_end(&mut now)?;
@@ -91,7 +92,13 @@ fn loader(folder: &Path) -> io::Result<Create> {
     }
     // SAFETY: the library stays loaded until the end, and the function has this signature.
     unsafe {
-        let library = LoadLibraryW(&Text::from(path.as_os_str()))?;
+        // The file that was checked, even if the name leads elsewhere by now.
+        let mut real = [0; 1024];
+        let n = GetFinalPathNameByHandleW(HANDLE(held.as_raw_handle()), &mut real, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) as usize;
+        if n == 0 || n >= real.len() {
+            return Err(io::Error::last_os_error());
+        }
+        let library = LoadLibraryExW(PCWSTR16(real.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
         LOADED.store(library.0 as isize, Ordering::Relaxed);
         let f = GetProcAddress(library, s!("CreateCoreWebView2EnvironmentWithOptions")).ok_or_else(io::Error::last_os_error)?;
         Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, Create>(f))

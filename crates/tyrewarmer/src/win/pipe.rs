@@ -119,8 +119,10 @@ pub fn serve(answer: impl Fn(Request) -> Answer) -> io::Result<()> {
 }
 
 /// Answers the window, which has no special rights: anyone at this computer can see how things are.
-/// What harms no data can be done by who could be an administrator, without asking every time. For
-/// the rest the window asks Windows, and uses the command line.
+/// Emptying the cache and the switch of fast writes are for the administrators, without the question
+/// of Windows every time: a program of theirs could at most make the drive slower, or put on the SSD
+/// what would be lost with it, and it can already delete the same files. The rest changes the disks of
+/// the computer: the window asks Windows, and uses the command line.
 pub fn serve_window(answer: impl Fn(Request) -> Answer) -> io::Result<()> {
     each_client(listen(WINDOW, &format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{WINDOW_ACCESS:#x};;;IU)"))?, |pipe| {
         // Nobody can keep the others out by staying silent.
