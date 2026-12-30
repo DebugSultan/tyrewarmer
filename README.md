@@ -220,12 +220,6 @@ a wrong one is noticed without trusting any other copy.
 - **Two SSDs**: a large one for what you read, a fast one for what you write.
 - **Warming up on purpose**: choose a game in the afternoon, and find it ready in the evening.
 
-## Support the project
-
-TyreWarmer is free. If it saved you the price of a large SSD, you can
-[give something back with PayPal](https://www.paypal.biz/laserpollo). [Your numbers](#your-numbers)
-help just as much, and cost nothing.
-
 ## Build
 
     cargo build --release                                     on Windows
