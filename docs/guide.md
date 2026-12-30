@@ -94,6 +94,29 @@ If not even that works, the drive can be taken back by hand, from PowerShell as 
 
 The log is in `C:\ProgramData\TyreWarmer\log.txt`: attach it when you report a problem.
 
+## Anonymous reports
+They are **off**, and stay off unless you turn them on in the settings. They help to know on which
+drives TyreWarmer works well, and where it fails. **See what is sent**, there, shows the whole report
+before you decide.
+
+- **What is in them**, once a week: the version of TyreWarmer and of Windows, the models and sizes of
+  the drives it uses, how much came from the SSD, whether fast writes are on, whether an SSD failed,
+  and at which lines of the program there were errors.
+- **After a measurement** you can also send that one alone, with **Send without a name**: the same
+  models, the processor, the memory, the name of the game and the times. The reports stay off.
+- **What is not in them**: names, files, paths, serial numbers, or any code that tells one computer
+  from another. If your drives are a rare pair, two reports of yours may look like they come from the
+  same computer, but nothing says whose it is. This also means that we cannot find the ones you sent
+  to delete them.
+- **Where they go**: to `tyrewarmer.laserpollo.com`, encrypted. It is run by who makes TyreWarmer, on
+  Cloudflare, with the database in the European Union. We keep the report and the day it came, and
+  not the address it came from. Cloudflare sees that address, as anyone who carries the traffic does.
+- **What for**: only to make TyreWarmer better. If we publish something, it is sums and averages.
+
+You turn them off in the same place, at any time. A program that you build yourself has no address to
+send them to, so it does not offer them. All of it can be read: [the server](../collector), and
+[what it accepts](../collector/check.js).
+
 ## From a terminal
 All of this can be done from a terminal opened as administrator, in the folder of the program.
 Here `E:` is the hard drive and `C:` the SSD.

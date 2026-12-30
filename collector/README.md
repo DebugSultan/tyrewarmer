@@ -1,14 +1,14 @@
 # The collector of anonymous reports
 
-It is not in use yet: the program sends nothing, and does not offer to, unless it is built with the
-address of a collector.
+It runs at `tyrewarmer.laserpollo.com`, for the program that is in the releases. One that is built
+without the address of a collector sends nothing, and does not offer to.
 
 - **Off by default.** Who wants to help turns the reports on in the settings, after seeing exactly
   what is sent, and can turn them off at any time. A measurement can also be sent once, with its own
   button.
 - **What is in them** is in [`examples.json`](examples.json), and nothing else is accepted: see
   [`check.js`](check.js). The program has a test on the same file.
-- **What is kept** is the report and the day it came. Not the address it came from, nor anything that
+- **What is kept** is the report and the day it came. Not the address it came from, nor any code that
   links two reports. Cloudflare sees that address, as anyone who carries the traffic does; here its logs
   are off.
 - **Who sends** is the window, with the rights of the user. The service, that has them all, never goes
@@ -20,7 +20,8 @@ To try it:
     npx wrangler d1 execute tyrewarmer-reports --local --file schema.sql
     npx wrangler dev
 
-To put it online, with the `database_id` that the second command gives in `wrangler.jsonc`:
+To put another one online, with your name and the `database_id` that the second command gives in
+`wrangler.jsonc`:
 
     npx wrangler login
     npx wrangler d1 create tyrewarmer-reports --jurisdiction eu

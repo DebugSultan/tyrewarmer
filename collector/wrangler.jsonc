@@ -2,9 +2,11 @@
   "name": "tyrewarmer-reports",
   "main": "worker.js",
   "compatibility_date": "2026-12-01",
-  "workers_dev": true,
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "tyrewarmer.laserpollo.com", "custom_domain": true }],
   // The logs of Cloudflare would keep the addresses of who sends.
   "observability": { "enabled": false },
-  "d1_databases": [{ "binding": "DB", "database_name": "tyrewarmer-reports", "database_id": "00000000-0000-0000-0000-000000000000" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "tyrewarmer-reports", "database_id": "f17b122e-e4e5-485d-bc7f-790d955e3408" }],
   "ratelimits": [{ "name": "LIMIT", "namespace_id": "1", "simple": { "limit": 10, "period": 60 } }]
 }

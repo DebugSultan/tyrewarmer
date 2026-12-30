@@ -191,7 +191,11 @@ the hard drive alone and then from the SSD, in a few minutes:
 **Share on GitHub** opens a form that is filled in already: the models of drives and processor, no
 names, no serial numbers, no paths. Nothing is sent until you press the button there. The rest is in
 [how to help](CONTRIBUTING.md), and all the numbers so far are
-[here](https://github.com/DebugSultan/tyrewarmer/issues?q=label%3Ameasurements).
+[here](https://github.com/DebugSultan/tyrewarmer/issues?q=label%3Ameasurements). Without an account,
+**Send without a name** gives us the same numbers.
+
+There are also anonymous reports, once a week, with what works and what fails. They are **off** until
+you turn them on, and you see [exactly what is sent](docs/guide.md#anonymous-reports) before.
 
 ## How it is tested
 

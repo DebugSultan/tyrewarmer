@@ -41,7 +41,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update -q && sudo apt-get install -qy gcc-mingw-w64-x86-64
       - run: rustup toolchain install "$RUST" --profile minimal --target "$TARGET" && rustup default "$RUST"
+      # Only the program that is published knows where the anonymous reports go.
       - run: cargo build --locked --release -p tyrewarmer --target "$TARGET"
+        env:
+          TYREWARMER_COLLECTOR: tyrewarmer.laserpollo.com
       - run: |
           mkdir out && cp "target/$TARGET/release/tyrewarmer.exe" out/TyreWarmer-Setup.exe
           cd out && sha256sum TyreWarmer-Setup.exe | tee TyreWarmer-Setup.exe.sha256

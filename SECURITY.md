@@ -18,4 +18,6 @@ What matters most:
 
 An administrator of the computer can already do everything: that is not a hole.
 
-The program connects to nothing outside of the computer.
+The service connects to nothing outside of the computer. The window does only for the
+[anonymous reports](docs/guide.md#anonymous-reports), if the user turns them on or sends a
+measurement. If the server that receives them kept or let out more than it says, that is a hole too.
