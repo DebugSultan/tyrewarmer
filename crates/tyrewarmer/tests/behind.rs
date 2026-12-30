@@ -551,22 +551,40 @@ fn a_full_log_slows_down_but_loses_nothing() {
     assert!(pc.hdd.content()[base as usize..][..8 * MB] == expected);
 }
 
+/// More than what is kept in memory, and little enough for the log.
+fn some_writes() -> Vec<(u64, Vec<u8>)> {
+    (0..40).map(|n| ((PART + 6 * MB + n * (MB >> 2)) as u64, vec![n as u8 + 1; MB >> 2])).collect()
+}
+
 #[test]
-fn the_ssd_does_not_have_to_read_while_more_is_written() {
+fn a_busy_ssd_does_not_have_to_read_while_more_is_written() {
     let mut rng = Rng(8);
     let pc = Pc::boot(Left { hdd: drive(&mut rng), ssd: vec![0; SSD], fast: true, failed: false }, i64::MAX).ok().unwrap();
     pc.hdd.write_pause.store(20, SeqCst);
-    // More than what is kept in memory, and little enough for the log.
-    let writes: Vec<_> = (0..40).map(|n| ((PART + 6 * MB + n * (MB >> 2)) as u64, vec![n as u8 + 1; MB >> 2])).collect();
-    let before = pc.ssd.reads.load(SeqCst);
-    for (at, data) in &writes {
-        pc.behind.write(*at, data).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // It is never still, as with a program that writes faster than it can.
+    pc.ssd.write_pause.store(60, SeqCst);
+    let (writes, before) = (some_writes(), pc.ssd.reads.load(SeqCst));
+    writes.iter().for_each(|(at, data)| pc.behind.write(*at, data).unwrap());
     assert_eq!(pc.ssd.reads.load(SeqCst), before, "it was read to transfer something");
     assert!(pc.behind.waiting().unwrap().bytes > 0);
     until("everything is transferred, now that nobody writes", || pc.behind.waiting().unwrap().bytes == 0);
     assert!(pc.ssd.reads.load(SeqCst) > before && has(&*pc.hdd, &writes) == writes.len());
+    pc.close(true, Duration::ZERO);
+}
+
+#[test]
+fn what_waits_needs_no_pause_if_the_ssd_has_time() {
+    let mut rng = Rng(8);
+    let pc = Pc::boot(Left { hdd: drive(&mut rng), ssd: vec![0; SSD], fast: true, failed: false }, i64::MAX).ok().unwrap();
+    let writes = some_writes();
+    writes.iter().for_each(|(at, data)| pc.behind.write(*at, data).unwrap());
+    // As with a download: something more comes all the time, but the SSD is hardly used.
+    let begin = Instant::now();
+    while has(&*pc.hdd, &writes) < writes.len() {
+        assert!(begin.elapsed() < Duration::from_secs(5), "only {} of {} were transferred", has(&*pc.hdd, &writes), writes.len());
+        pc.behind.write((PART + 30 * MB) as u64, &[9; 4096]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
     pc.close(true, Duration::ZERO);
 }
 

@@ -68,9 +68,11 @@ const RUN: usize = 4 << 20;
 /// A program reading from the hard drive goes first, but only for so long.
 const QUIET: Duration = Duration::from_millis(30);
 const OLD: Duration = Duration::from_secs(300);
-/// While more is being written, only what is still in memory is transferred: a cheap SSD that has to
-/// read at the same time writes slower than a hard drive. The rest begins after this long.
-const CALM: Duration = Duration::from_secs(1);
+/// While the SSD is busy with what comes, only what is still in memory is transferred: a cheap one that
+/// has to read at the same time writes slower than a hard drive. It is busy if in about the last second
+/// it was writing for more than this part of the time.
+const BUSY: f64 = 0.5;
+const LATELY: Duration = Duration::from_secs(1);
 /// What was just written stays on the SSD for a moment: more may come for the same place, or near.
 const SETTLE: Duration = Duration::from_secs(1);
 /// How often the room of what was transferred is given back, if nobody is waiting for it.
@@ -226,8 +228,35 @@ struct State {
     stuck: Option<io::ErrorKind>,
     reading: usize,
     last_read: Instant,
-    last_write: Instant,
+    load: Load,
     closing: bool,
+}
+
+/// How much of the time the SSD spends writing the log. What happened long ago counts less.
+struct Load {
+    share: f64,
+    until: Instant,
+}
+
+impl Load {
+    fn new() -> Self {
+        Self { share: 0.0, until: Instant::now() }
+    }
+
+    fn now(&self) -> f64 {
+        self.share * left_after(self.until.elapsed())
+    }
+
+    /// It was writing from `begin` until now.
+    fn wrote(&mut self, begin: Instant) {
+        self.share = self.now() + 1.0 - left_after(begin.elapsed());
+        self.until = Instant::now();
+    }
+}
+
+/// How much something still counts after some time.
+fn left_after(time: Duration) -> f64 {
+    (-time.as_secs_f64() / LATELY.as_secs_f64()).exp()
 }
 
 /// The part of the SSD where writes wait.
@@ -536,7 +565,7 @@ impl Behind {
             stuck: None,
             reading: 0,
             last_read: Instant::now(),
-            last_write: Instant::now(),
+            load: Load::new(),
             closing: false,
         };
         Arc::new(Self { hdd, note, state: Mutex::new(state), changed: Condvar::new(), used: AtomicBool::new(false), interrupt: AtomicBool::new(false), mover: Mutex::new(None) })
@@ -839,10 +868,12 @@ impl Behind {
         }
         let sum = xxh3_64(&b[8..PAGE]);
         b[..8].copy_from_slice(&sum.to_le_bytes());
+        let begin = Instant::now();
         let written = area.ssd.write(area.at(start.place), &b);
 
         let mut st = self.lock();
         st.leading = false;
+        st.load.wrote(begin);
         if written.is_err() {
             // They stay without an answer until they can go to the hard drive.
             for r in ended.into_iter().rev() {
@@ -860,7 +891,6 @@ impl Behind {
         st.bytes += size as u64;
         st.head = end;
         st.waiting.push_back(batch);
-        st.last_write = Instant::now();
         ended.iter().for_each(|r| _ = r.done.set(true));
         self.changed.notify_all();
         st
@@ -914,7 +944,7 @@ impl Behind {
 
     /// Whether what waits can also be read from the SSD to transfer it.
     fn may_read(&self, st: &State, area: &Area) -> bool {
-        self.pressed(st, area) || st.last_write.elapsed() > CALM || st.waiting.front().is_some_and(|b| b.since.elapsed() > OLD)
+        self.pressed(st, area) || st.load.now() < BUSY || st.waiting.front().is_some_and(|b| b.since.elapsed() > OLD)
     }
 
     fn pressed(&self, st: &State, area: &Area) -> bool {
@@ -934,8 +964,7 @@ impl Behind {
                 let moved = self.transfer(&area, some);
                 st = self.lock();
                 match moved {
-                    Ok(()) => st.stuck = None,
-                    Err(Failure::Interrupted) => {}
+                    Ok(()) | Err(Failure::Interrupted) => {}
                     Err(Failure::Ssd) => self.lose(&mut st),
                     Err(Failure::Hdd(e)) => {
                         // It may only be unplugged: what waits is not lost.
@@ -1069,6 +1098,7 @@ impl Behind {
         }
         write(run, &out)?;
         let mut st = self.lock();
+        st.stuck = None;
         for (b, _) in group {
             st.pieces.remove(b);
             if b.memory.lock().unwrap().take().is_some() {
