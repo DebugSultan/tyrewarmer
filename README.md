@@ -145,8 +145,10 @@ You need Windows 11, a hard drive that is not the one Windows starts from, and s
 SSD formatted as NTFS. Open `tyrewarmer.exe`: it finds the drives, suggests a size, and asks for
 one click. From then on it starts with Windows, and stays in an icon near the clock.
 
-<!-- window -->
-<!-- /window -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/window-dark.png">
+  <img src="docs/img/window-light.png" width="720" alt="The window of TyreWarmer. On the left, the first time: a hard drive, an SSD, how much of it to use, and a button. On the right, a drive that is on: a tyre whose band shows that 69% of what was read came from the SSD, the room taken by the cache, and the switch for fast writes.">
+</picture>
 
 **First, a copy of the data you do not want to lose**: it is tested hard, but on few computers.
 [The guide](docs/guide.md) has the rest, and what to do if something goes wrong.
