@@ -1,4 +1,6 @@
 #include <winver.h>
+#define TEXT_OF(x) #x
+#define JOINED(a, b, c) TEXT_OF(a) "." TEXT_OF(b) "." TEXT_OF(c)
 1 ICON "tyrewarmer.ico"
 2 ICON "problem.ico"
 1 24 "app.manifest"
@@ -14,6 +16,9 @@ BEGIN
       VALUE "CompanyName", "DebugSultan"
       VALUE "FileDescription", "TyreWarmer"
       VALUE "ProductName", "TyreWarmer"
+      // Without these, some programs do not read the others either.
+      VALUE "FileVersion", JOINED(MAJOR, MINOR, PATCH)
+      VALUE "ProductVersion", JOINED(MAJOR, MINOR, PATCH)
       VALUE "OriginalFilename", "tyrewarmer.exe"
       VALUE "LegalCopyright", "MIT licence"
     END
