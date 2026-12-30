@@ -80,6 +80,8 @@ section p { font-size: 13px; line-height: 18px; margin-top: 2px; }
 
 .notice { background: var(--raised); border-left: 4px solid var(--warm); border-radius: 0 6px 6px 0; padding: 10px 14px; margin-top: 14px; }
 .notice + section { margin-top: 14px; }
+/* Something to say takes its room from the tyre. */
+main:has(> .notice) > .tyre:not(.small) { width: 150px; height: 150px; margin: 6px auto 8px; }
 .notice.bad { border-color: var(--bad); }
 .notice p { color: var(--ink); white-space: pre-line; user-select: text; overflow-wrap: anywhere; }
 .notice .row { margin-top: 8px; gap: 16px; }
