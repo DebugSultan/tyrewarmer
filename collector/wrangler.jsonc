@@ -1,6 +1,8 @@
 {
   "name": "tyrewarmer-reports",
   "main": "worker.js",
+  // The site, made by site/build.py. Only what is not there gets to the worker.
+  "assets": { "directory": "public" },
   "compatibility_date": "2026-12-01",
   "workers_dev": false,
   "preview_urls": false,

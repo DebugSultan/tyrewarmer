@@ -26,9 +26,10 @@ To put another one online, with your name and the `database_id` that the second 
     npx wrangler login
     npx wrangler d1 create tyrewarmer-reports --jurisdiction eu
     npx wrangler d1 execute tyrewarmer-reports --remote --file schema.sql
+    python3 ../site/build.py https://tyrewarmer.laserpollo.com public
     npx wrangler deploy
 
-Then the program is built with `TYREWARMER_COLLECTOR` set to the name of that server.
+The second to last line makes [the site](../site), that has the same address. Then the program is built with `TYREWARMER_COLLECTOR` set to the name of that server.
 
 To read them:
 

@@ -225,6 +225,13 @@ together, and what you stop using leaves room by itself. A game that is all on a
 The hard drive goes on alone, with all your files: the SSD only has copies. The exception is fast writes,
 that are off until you turn them on: with them, the last things you wrote can be lost if the SSD dies.
 
+### Is it an alternative to PrimoCache?
+Yes, if what you want is an SSD that makes a hard drive quicker on Windows 11, for free and with the code in
+the open. PrimoCache has been around for years and does more: it also caches in memory, and works on older
+versions of Windows. We have not measured one against the other. Here is
+[a comparison](https://tyrewarmer.laserpollo.com/#primocache); PrimoCache is a product of Romex Software, that
+has nothing to do with this project.
+
 ### Does it use the memory of the PC as a cache?
 No, only the SSD, so what is there is still there after a restart. Windows goes on using the free memory in
 its own way.
